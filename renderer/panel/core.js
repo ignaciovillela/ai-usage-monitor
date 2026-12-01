@@ -388,6 +388,21 @@ function drawIcon(ctx, size, params) {
     ring(r2, w2, elapsed, TIME_COLOR, 0.30);
   }
   drawIconNumber(ctx, size, text, ink, alpha, num);
+  drawIconTag(ctx, size, params);
+}
+// Etiqueta en la esquina, fuera del gráfico: se ancla por su esquina superior izquierda (dx = dy = -0.5), así queda
+// pegada ahí con 1 o 3 caracteres; al moverla no se sale del cuadro.
+function drawIconTag(ctx, size, params) {
+  const { tag, ink = "255,255,255" } = params;
+  if (!tag) return;
+  const t = params.tagStyle || {};
+  let px = Math.round(size * 0.15 * Math.min(2, Math.max(0.3, Number(t.scale) || 1)));
+  const font = () => `800 ${px}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+  for (ctx.font = font(); px > 6 && ctx.measureText(tag).width > size * 0.8; ctx.font = font()) px--;
+  const at = (offset, length) => Math.max(0, Math.min(size - length, size * (0.5 + (offset ?? -0.5))));
+  ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillStyle = `rgba(${ink}, ${t.alpha ?? 0.7})`;
+  ctx.fillText(tag, at(t.dx, ctx.measureText(tag).width), at(t.dy, px));
 }
 // Número del ícono: solo dígitos (para poder usar una fuente grande), semitransparente y sin contorno ni disco,
 // así la forma se ve a través. Su color (claro u oscuro) contrasta con la barra de Chrome.

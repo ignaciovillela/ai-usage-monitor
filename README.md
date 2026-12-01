@@ -144,6 +144,10 @@ El pie del panel muestra la versión de la app y, con servidor propio, la del se
 
 **Resumen de la actualización.** Al abrir una versión distinta de la última vez, el panel muestra *Actualizado a vX* con lo que cambió: las viñetas de las notas de los releases intermedios y los títulos de los commits entre ambas versiones (sin los merges), hasta que pulses *Entendido*. Si la versión anterior era un dev que ya se borró (se conservan 10), no hay lista de commits y queda solo el enlace a GitHub. Con *Buscar actualizaciones* desactivado no se consulta GitHub y el resumen solo dice de qué versión vienes.
 
+## Distinguir instancias
+
+En Ajustes → Ícono, **Etiqueta en el ícono** escribe un texto propio de hasta 3 caracteres (se respetan mayúsculas y minúsculas), en la esquina superior izquierda, fuera del gráfico. Se pueden ajustar posición, tamaño y transparencia, con vista previa. Viene apagada.
+
 ## Privacidad
 
 Todo queda en tu equipo: `~/Library/Application Support/AI Usage Monitor` (macOS) o `%APPDATA%\AI Usage Monitor` (Windows) (historial, modelo, ajustes y la sesión de la ventana de claude.ai). Se guardan porcentajes de uso y horas de reinicio, no contenido de conversaciones. «Exportar CSV» incluye tu patrón de uso: no lo subas al repositorio (`*.csv` está en `.gitignore`).

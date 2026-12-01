@@ -173,6 +173,14 @@
 
       <section class="card group" aria-labelledby="g-icon">
         <h3 id="g-icon">Ícono</h3>
+        <label class="row switch-row">
+          <span class="row-text"><span class="row-title">Etiqueta en el ícono</span><span class="row-desc">Texto propio para distinguir instancias</span></span>
+          <input type="checkbox" id="show-account-tag" class="switch">
+        </label>
+        <div class="row">
+          <label class="row-title" for="account-tag">Texto (máx. 3 caracteres)</label>
+          <input id="account-tag" type="text" maxlength="3" size="4" placeholder="abc" autocomplete="off">
+        </div>
         <div class="icon-preview" aria-hidden="true">
           <div class="pv light"><canvas id="pv-light" width="128" height="128"></canvas><canvas id="pv-light-s" width="32" height="32"></canvas></div>
           <div class="pv dark"><canvas id="pv-dark" width="128" height="128"></canvas><canvas id="pv-dark-s" width="32" height="32"></canvas></div>
@@ -204,6 +212,14 @@
           <label class="slider"><span>Horizontal</span><input type="range" id="number-dx" min="-30" max="30" step="1"><b id="dx-value"></b></label>
           <label class="slider"><span>Vertical</span><input type="range" id="number-dy" min="-30" max="30" step="1"><b id="dy-value"></b></label>
           <button id="number-reset" class="link-btn small">Restablecer tamaño y posición</button>
+        </details>
+        <details class="sub">
+          <summary>Ajustar la etiqueta</summary>
+          <label class="slider"><span>Transparencia</span><input type="range" id="tag-alpha" min="15" max="100" step="5"><b id="tag-alpha-value"></b></label>
+          <label class="slider"><span>Tamaño</span><input type="range" id="tag-scale" min="50" max="160" step="5"><b id="tag-scale-value"></b></label>
+          <label class="slider"><span>Horizontal</span><input type="range" id="tag-dx" min="-50" max="50" step="1"><b id="tag-dx-value"></b></label>
+          <label class="slider"><span>Vertical</span><input type="range" id="tag-dy" min="-50" max="50" step="1"><b id="tag-dy-value"></b></label>
+          <button id="tag-reset" class="link-btn small">Restablecer tamaño y posición</button>
         </details>
       </section>
 

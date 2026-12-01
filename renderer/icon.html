@@ -10,7 +10,7 @@
 function renderIcon(params, size, plate = true) {
   const inner = document.createElement("canvas");
   inner.width = inner.height = size;
-  drawIcon(inner.getContext("2d"), size, params);
+  drawIcon(inner.getContext("2d"), size, plate ? { ...params, tag: "" } : params);   // con placa, la etiqueta va en su borde
   if (!plate) return inner.toDataURL("image/png");
 
   const canvas = document.createElement("canvas");
@@ -33,6 +33,10 @@ function renderIcon(params, size, plate = true) {
 
   const s = body * 0.76, o = (size - s) / 2;
   ctx.drawImage(inner, o, o, s, s);
+  const edge = margin + body * 0.07;      // dentro de la esquina redondeada y fuera del gráfico
+  ctx.save(); ctx.translate(edge, edge);
+  drawIconTag(ctx, size - edge * 2, { ...params, tagStyle: { ...params.tagStyle, scale: (params.tagStyle?.scale ?? 1) * size / (size - edge * 2) } });
+  ctx.restore();
   return canvas.toDataURL("image/png");
 }
 </script>
