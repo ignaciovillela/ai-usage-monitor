@@ -699,8 +699,13 @@ function renderAll() {
 }
 const fmtDay = ts => new Date(ts).toLocaleDateString(LOCALE, { day: "numeric", month: "short" });
 async function load() {
-  const data = await chrome.storage.local.get([STATE_KEY, SAMPLES_KEY, ALERTS_KEY, BADGE_KEY, ICON_SHAPE_KEY, NUMBER_ALPHA_KEY, NUMBER_SCALE_KEY, NUMBER_DX_KEY, NUMBER_DY_KEY, BLOCKS_KEY, WINDOWS_KEY, FLOG_KEY, WEEKLY_KEY, "viewScope", "appVersion", "dataSource", "dataPriority", "claudeCodeConnected", "remoteUrl", "remoteUrlOnline", "remoteTokenSet", "remoteFromEnv", "serverVersion", "remoteVia", "updateAdvice", "updateCheck", "repoUrl", "updateChannel", "canInstallUpdate", "updateSummary", "updateProgress", "pollSeconds", "openAtLogin"]);
+  const data = await chrome.storage.local.get([STATE_KEY, SAMPLES_KEY, ALERTS_KEY, BADGE_KEY, ICON_SHAPE_KEY, NUMBER_ALPHA_KEY, NUMBER_SCALE_KEY, NUMBER_DX_KEY, NUMBER_DY_KEY, BLOCKS_KEY, WINDOWS_KEY, FLOG_KEY, WEEKLY_KEY, "viewScope", "appVersion", "dataSource", "dataPriority", "claudeCodeConnected", "remoteUrl", "remoteUrlOnline", "remoteTokenSet", "remoteFromEnv", "serverVersion", "remoteVia", "updateAdvice", "updateCheck", "repoUrl", "updateChannel", "canInstallUpdate", "updateSummary", "updateProgress", "pollSeconds", "openAtLogin", "showAccountTag", "accountTag", "tagDx", "tagDy", "tagScale", "tagAlpha"]);
   model = { state: data[STATE_KEY] || {}, samples: unpackSamples(data[SAMPLES_KEY]), blocks: data[BLOCKS_KEY] || [], weeklyLog: data[WEEKLY_KEY] || [], now: Date.now() };
+  $("show-account-tag").checked = data.showAccountTag === true;
+  if (document.activeElement !== $("account-tag")) $("account-tag").value = data.accountTag || "";
+  for (const [part, key, fallback] of tagControls) $("tag-" + part).value = Math.round((data[key] ?? fallback) * 100);
+  updateTagLabels();
+  model.tag = data.showAccountTag ? data.accountTag || "" : "";
   setScope(data.viewScope);
   $("icon-shape").value = ["rings", "donut", "pie1", "pie2", "pie3"].includes(data[ICON_SHAPE_KEY]) ? data[ICON_SHAPE_KEY] : "donut";
   const alpha = Math.round(Math.min(1, Math.max(0.15, Number(data[NUMBER_ALPHA_KEY]) || 0.48)) * 100);
@@ -952,8 +957,23 @@ document.addEventListener("keydown", e => {
 });
 for (const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click", () => { ui.tab = b.dataset.tab; renderChart(); });
 $("view-toggle").addEventListener("click", () => { ui.view = ui.view === "table" ? "chart" : "table"; renderChart(); });
+$("show-account-tag").addEventListener("change", e => chrome.storage.local.set({ showAccountTag: e.target.checked }).then(load));
+$("account-tag").addEventListener("change", e => chrome.storage.local.set({ accountTag: e.target.value }).then(load));
 $("alerts").addEventListener("change", e => chrome.storage.local.set({ [ALERTS_KEY]: e.target.checked }));
 // Vista previa del ícono con los valores actuales de las barras (sin esperar a guardar).
+const tagControls = [["alpha", "tagAlpha", 0.7], ["scale", "tagScale", 1], ["dx", "tagDx", -0.5], ["dy", "tagDy", -0.5]];
+function updateTagLabels() {
+  for (const [part] of tagControls) $("tag-" + part + "-value").textContent = $("tag-" + part).value + (["alpha", "scale"].includes(part) ? " %" : "");
+}
+for (const [part, key] of tagControls) {
+  $("tag-" + part).addEventListener("input", () => { updateTagLabels(); renderIconPreview(); });
+  $("tag-" + part).addEventListener("change", e => chrome.storage.local.set({ [key]: Number(e.target.value) / 100 }));
+}
+$("tag-reset").addEventListener("click", () => {
+  for (const [part, , fallback] of tagControls.slice(1)) $("tag-" + part).value = fallback * 100;
+  updateTagLabels(); renderIconPreview();
+  chrome.storage.local.set({ tagScale: 1, tagDx: -0.5, tagDy: -0.5 });
+});
 function updateNumberLabels() {
   $("scale-value").textContent = `${$("number-scale").value} %`;
   $("dx-value").textContent = $("number-dx").value;
@@ -968,7 +988,7 @@ function renderIconPreview() {
   for (const [id, ink] of [["pv-light", "31,33,36"], ["pv-dark", "255,255,255"]]) {
     for (const [suffix, size] of [["", 128], ["-s", 32]]) {
       const canvas = $(id + suffix);
-      drawIcon(canvas.getContext("2d"), size, iconParams(s, level, now, text, shape, ink, alpha, num));
+      drawIcon(canvas.getContext("2d"), size, { ...iconParams(s, level, now, text, shape, ink, alpha, num), tag: model.tag, tagStyle: Object.fromEntries(tagControls.map(([part]) => [part, Number($("tag-" + part).value) / 100])) });
     }
   }
 }
@@ -1024,7 +1044,7 @@ $("import").addEventListener("click", () => {
   });
 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && (changes[STATE_KEY] || changes[SAMPLES_KEY])) load();
+  if (area === "local" && (changes[STATE_KEY] || changes[SAMPLES_KEY] || changes.showAccountTag || changes.accountTag)) load();
   if (area === "local" && changes.updateProgress) { ui.updates = { ...(ui.updates || {}), progress: changes.updateProgress.newValue }; renderUpdates(); }
   if (area === "local" && changes.panelView) showSettings(changes.panelView.newValue === "settings");    // «Ajustes…» del menú
 });

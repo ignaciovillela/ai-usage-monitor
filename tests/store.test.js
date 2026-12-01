@@ -30,3 +30,17 @@ test("source «auto» y su prioridad se respetan; una prioridad inválida vuelve
   fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ source: "auto", priority: "otra" }));
   assert.equal(store.loadSettings().priority, "oauth");
 });
+test("etiqueta: apagada por defecto, respeta mayúsculas y minúsculas, con límites", () => {
+  fs.writeFileSync(path.join(dir, "settings.json"), "{}");
+  let s = store.loadSettings();
+  assert.equal(s.showAccountTag, false); assert.equal(s.accountTag, "");
+  assert.equal(s.tagDx, -.5); assert.equal(s.tagDy, -.5);
+  store.saveSettings({ showAccountTag: true, accountTag: " aBcDe\n\u202e", tagDx: -9, tagDy: 9, tagScale: 99, tagAlpha: -1 });
+  s = store.loadSettings();
+  assert.equal(s.showAccountTag, true); assert.equal(s.accountTag, "aBc");
+  assert.equal(s.tagDx, -.5); assert.equal(s.tagDy, .5);
+  assert.equal(s.tagScale, 1.6); assert.equal(s.tagAlpha, .15);
+  s = store.sanitizeSettings({ tagDx: NaN, tagDy: Infinity, tagScale: "mal", tagAlpha: undefined });
+  assert.equal(s.tagDx, -.5); assert.equal(s.tagDy, -.5);
+  assert.equal(s.tagScale, 1); assert.equal(s.tagAlpha, .7);
+});
