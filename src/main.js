@@ -1,11 +1,16 @@
-// AI Usage Monitor: ícono dinámico del Dock con el uso de Claude y su proyección hasta el reinicio.
+// AI Usage Monitor: ícono dinámico del Dock con el uso del servicio activo y su proyección hasta el reinicio.
 // Lee el uso con tu propia sesión de claude.ai, iniciada en una ventana de la app (sin extensión ni navegador).
 const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, session, ipcMain, dialog, screen, safeStorage, shell, clipboard } = require("electron");
 const fs = require("fs");
 const path = require("path");
+const APP_NAME = "AI Usage Monitor";
+app.setName(APP_NAME);
 const engine = require("./engine");
 const { parseUsage, pageScript } = require("./providers/claude");
 const claudeCode = require("./providers/claude-code");
+const codex = require("./providers/codex");
+const instances = require("./instances");
+const os = require("os");
 const remote = require("./providers/remote");
 const updates = require("./updates");
 const selfupdate = require("./selfupdate");
@@ -20,9 +25,9 @@ const MOCK = process.env.USAGE_MONITOR_MOCK ? require("./mockfeed") : null;
 const ICON_REFRESH_MS = 5000;           // el ícono se redibuja cada pocos segundos (anillo de tiempo y cuentas atrás)
 const PAGE_RELOAD_MS = 3 * 60 * 60 * 1000;
 
-app.setName("AI Usage Monitor");
 const APP_ID = "io.github.ignaciovillela.ai-usage-monitor";
 if (process.platform === "win32") app.setAppUserModelId(APP_ID);   // necesario para las notificaciones de Windows
+if (process.env.USAGE_MONITOR_APPDATA) app.setPath("appData", process.env.USAGE_MONITOR_APPDATA);   // para pruebas: otra carpeta donde viven las instancias
 if (process.env.USAGE_MONITOR_DATA) app.setPath("userData", process.env.USAGE_MONITOR_DATA);   // para pruebas: otra instancia, otros datos
 // Instalaciones anteriores (la app se llamó «Usage Monitor» y antes «Claude Usage»): se copian historial y ajustes una sola vez.
 // La sesión de claude.ai no se copia (ni el token del servidor propio, que va cifrado con la clave del nombre anterior): hay que ponerlos de nuevo.
@@ -37,6 +42,7 @@ if (!process.env.USAGE_MONITOR_DATA && !SELFTEST && !MAKE_ICON && !process.argv.
   } catch (e) { console.error("no se pudo migrar la instalación anterior:", e.message); }
   try { claudeCode.migrateLegacyFeed(); } catch (e) { console.error("no se pudo migrar la conexión con Claude Code:", e.message); }
 }
+// El bloqueo de instancia única depende de la carpeta de datos: otra USAGE_MONITOR_DATA permite una segunda instancia a la vez.
 if (!SELFTEST && !MAKE_ICON && !process.argv.some(x => x.startsWith("--panel-shot=")) && !app.requestSingleInstanceLock()) app.quit();
 
 let settings, persisted, win, iconWin, panelWin, tray = null;   // tray: solo en Windows (macOS usa el Dock)
@@ -51,14 +57,14 @@ const startedConnecting = { at: 0 };
 function currentState() {
   const st = persisted.state;
   if (st.status === "connected" && !MOCK && Date.now() - (st.updatedAt || 0) > STALE_MS) {
-    return { status: "error", error: "Sin lecturas recientes de claude.ai. Abre la ventana de claude.ai desde el menú.", updatedAt: st.updatedAt };
+    return { status: "error", error: settings.service === "codex" ? "Sin lecturas recientes de Codex. Actualiza desde el panel." : "Sin lecturas recientes de claude.ai. Abre la ventana de claude.ai desde el menú.", updatedAt: st.updatedAt };
   }
   return st;
 }
 
 // ── Datos persistidos ───────────────────────────────────────────────────────
 function initPersisted() {
-  const d = store.loadData() || {};
+  const d = store.loadData(settings.service) || {};
   return {
     samples: engine.unpackSamples(d.samples), blocks: d.blocks, model: d.model,
     windows: d.windows || [], forecastLog: d.forecastLog || [], weeklyLog: d.weeklyLog || [], state: d.state || { status: "idle" }
@@ -70,7 +76,7 @@ const serialize = () => ({
 });
 function saveSoon() {
   if (saveTimer) return;
-  saveTimer = setTimeout(() => { saveTimer = null; store.saveData(serialize()); }, 30000);
+  saveTimer = setTimeout(() => { saveTimer = null; store.saveData(serialize(), settings.service); }, 30000);
 }
 
 // ── Consulta a claude.ai desde la página (misma sesión que el navegador) ────
@@ -130,13 +136,15 @@ async function setRemote({ url, urlOnline, token, clearToken } = {}) {
 // Fuentes en el orden en que se consultan: una sola, o las dos según la prioridad elegida («auto»).
 // «auto» consulta primero la elegida y luego las demás; claude.ai (ventana con login) solo entra si es la prioritaria.
 const AUTO_FALLBACK = ["oauth", "claude-code"];
-const sourceOrder = () => settings.source !== "auto" ? [settings.source] : [settings.priority, ...AUTO_FALLBACK.filter(v => v !== settings.priority)];
-const SOURCE_NAMES = { web: "claude.ai", "claude-code": "Claude Code (archivo)", oauth: "Claude Code (cuenta)", remote: "Servidor propio" };
+const serviceName = () => settings.service === "codex" ? "Codex" : "Claude";
+const sourceOrder = () => settings.service === "codex" ? ["codex"] : settings.source !== "auto" ? [settings.source] : [settings.priority, ...AUTO_FALLBACK.filter(v => v !== settings.priority)];
+const SOURCE_NAMES = { codex: "Codex (sesiones locales)", web: "claude.ai", "claude-code": "Claude Code (archivo)", oauth: "Claude Code (cuenta)", remote: "Servidor propio" };
 
 // ── Ciclo de consulta ───────────────────────────────────────────────────────
 // Devuelve el uso con `via` (qué fuente respondió) y `fellBack` (respondió una de respaldo). Si todas fallan se informa el error de claude.ai, que es el accionable.
 async function readUsage(now, manual) {
   if (MOCK) return MOCK.next();
+  if (settings.service === "codex") return { ...codex.readFeed(codex.codexHome(), now), via: "codex", fellBack: false };
   return pickUsage(sourceOrder(), {
     web: fetchUsageViaPage,
     oauth: () => claudeOauth.readUsage(),
@@ -178,7 +186,7 @@ async function checkUpdates() {
   refreshAdvice();
 }
 function refreshAdvice() {
-  const serverVersion = settings.source === "remote" && remoteInfo ? remoteInfo.version : null;
+  const serverVersion = settings.service === "claude" && settings.source === "remote" && remoteInfo ? remoteInfo.version : null;
   updateAdvice = updates.advice({ appVersion: app.getVersion(), serverVersion, latest: settings.updateCheck ? latest : null, releasesPage: releases.page, channel: updateChannel() });
   for (const a of updateAdvice) {
     const key = `${a.kind}@${a.version}`;
@@ -325,14 +333,15 @@ async function noteVersionChange() {
   refreshChrome(true); notifyPanel();
 }
 const STALE_DROP_MAX_MS = 15 * 60e3;
-let staleSince = 0;
+let staleSince = 0, serviceGeneration = 0;
 async function tick({ manual = false } = {}) {      // manual: «Actualizar ahora» o la flecha del panel
   if (busy) return;
   busy = true;
-  const now = Date.now();
+  const now = Date.now(), generation = serviceGeneration;
   try {
-    if (settings.source === "claude-code") watchFeed();
+    if (settings.service === "claude" && settings.source === "claude-code") watchFeed();
     const usage = await readUsage(now, manual);
+    if (generation !== serviceGeneration) return;
     // Lectura vieja (otra sesión de Claude Code reescribió su último porcentaje): se ignora y se conserva el último dato bueno.
     // Si la caída se mantiene más de 15 min se acepta (el dato equivocado sería el guardado, no el nuevo).
     const prev = persisted.state;
@@ -349,16 +358,18 @@ async function tick({ manual = false } = {}) {      // manual: «Actualizar ahor
     if (settings.alerts) res.events.forEach(notify);
     saveSoon();
   } catch (e) {
+    if (generation !== serviceGeneration) return;
     if (e.kind !== "nofeed" && e.kind !== "config") errors++;      // esperar datos de Claude Code o la URL del servidor no es un fallo: no se espacian los intentos
     persisted.state = { ...persisted.state, status: e.kind === "auth" ? "auth" : "error", waiting: e.kind === "nofeed", error: e.message || String(e), updatedAt: now };
     // Sin sesión (cualquier modo con claude.ai) o, solo en «solo claude.ai», dos fallos seguidos: se muestra la ventana de claude.ai para iniciar sesión o completar una verificación.
-    if (((settings.source === "web" && errors >= 2) || (sourceOrder().includes("web") && e.kind === "auth")) && !loginShown) { loginShown = true; showLogin(); }
+    if (settings.service === "claude" && ((settings.source === "web" && errors >= 2) || (sourceOrder().includes("web") && e.kind === "auth")) && !loginShown) { loginShown = true; showLogin(); }
   } finally {
     busy = false;
     await render(true);
     refreshChrome();
     notifyPanel();
     schedule();
+    if (generation !== serviceGeneration) { clearTimeout(pollTimer); pollTimer = setTimeout(tick, 0); }
   }
 }
 // Claude Code escribe el archivo de datos cuando llega una respuesta: se observa la carpeta para actualizar al instante, sin esperar al sondeo.
@@ -369,7 +380,7 @@ function watchFeed() {
     feedWatcher = fs.watch(path.dirname(claudeCode.feedFile()), (_ev, name) => {
       if (name && name !== path.basename(claudeCode.feedFile())) return;
       clearTimeout(feedWatchTimer);
-      feedWatchTimer = setTimeout(() => { if (settings.source === "claude-code" && !busy) tick(); }, 400);
+      feedWatchTimer = setTimeout(() => { if (settings.service === "claude" && settings.source === "claude-code" && !busy) tick(); }, 400);
     });
     feedWatcher.on("error", () => { feedWatcher = null; });
   } catch (_) { /* la carpeta aún no existe: se reintenta tras conectar y en cada consulta */ }
@@ -384,10 +395,10 @@ function schedule() {
 function notify(e) {
   const fmt = engine;
   if (e.type === "threshold") {
-    new Notification({ title: `Claude: ${e.threshold}% de uso`, body: `El uso de la ventana de cinco horas ha llegado al ${e.percent.toFixed(1)}%.` }).show();
+    new Notification({ title: `${serviceName()}: ${e.threshold}% de uso`, body: `El uso de la ventana de cinco horas ha llegado al ${e.percent.toFixed(1)}%.` }).show();
   } else if (e.type === "projection") {
     const odds = e.prob !== null ? `Probabilidad ${Math.round(e.prob * 100)} % de llegar al 100 %: ` : "A este ritmo llegarás al 100 % ";
-    new Notification({ title: "Claude: límite cerca", body: `${odds}mediana a las ${fmt.fmtClock(e.hitAt)} (en ${fmt.fmtDuration(e.minutesToHit)}), antes del reinicio de las ${fmt.fmtClock(e.resetsAt)}.` }).show();
+    new Notification({ title: `${serviceName()}: límite cerca`, body: `${odds}mediana a las ${fmt.fmtClock(e.hitAt)} (en ${fmt.fmtDuration(e.minutesToHit)}), antes del reinicio de las ${fmt.fmtClock(e.resetsAt)}.` }).show();
   }
 }
 
@@ -452,8 +463,108 @@ function statusLines() {
     if (parts.why) lines.push(parts.why);
     for (const w of s.weekly || []) lines.push(`${engine.weeklyLabel(w.key)} ${engine.fmtPct(w.utilization, 0)}`);
   } else if (s.status === "auth") lines.push("Inicia sesión en claude.ai (ventana abierta)");
-  else lines.push(s.error || "Conectando con claude.ai…");
+  else lines.push(s.error || `Consultando ${serviceName()}…`);
   return lines;
+}
+function setService(value) {
+  if (!["claude", "codex"].includes(value) || value === settings.service) return;
+  clearTimeout(saveTimer); saveTimer = null;
+  store.saveData(serialize(), settings.service);
+  serviceGeneration++;
+  settings = { ...settings, service: value };
+  store.saveSettings(settings);
+  persisted = initPersisted();
+  errors = 0; loginShown = false; staleSince = 0;
+  if (sourceOrder().includes("web") && !win) createSessionWindow();
+  render(true); refreshAdvice(); notifyPanel();
+  tick();      // si había una consulta en curso, su finally programa la siguiente
+}
+// ── Instancias independientes (clonar la app) ───────────────────────────────
+// Cada instancia es esta misma app con su propia carpeta de datos; se abren a la vez (ver src/instances.js).
+const instanceView = () => {
+  const cur = app.getPath("userData");
+  return instances.list(app.getPath("appData")).map(i => ({ id: i.id, name: i.name, main: !!i.main, autoOpen: !!i.autoOpen, current: i.dataDir === cur, running: i.dataDir === cur || instances.isRunning(i.dataDir) }));
+};
+let instanceName = "";      // nombre de esta instancia si no es la principal o fue renombrada (se muestra en el panel)
+function refreshInstanceName() {
+  try { const me = instanceView().find(i => i.current); instanceName = me && (!me.main || me.name !== "Principal") ? me.name : ""; } catch (_) { instanceName = ""; }
+}
+// «Abrir juntas»: al abrir una instancia marcada, se abren también las demás marcadas que no estén corriendo.
+function openCompanions() {
+  try { for (const it of instances.companions(app.getPath("appData"), app.getPath("userData"))) if (!instances.isRunning(it.dataDir)) launchInstance(it.dataDir); } catch (_) { /* es una comodidad: no debe frenar el arranque */ }
+}
+function updateInstance(msg) {
+  const patch = {};
+  if (typeof msg.name === "string") patch.name = msg.name;
+  if (typeof msg.autoOpen === "boolean") patch.autoOpen = msg.autoOpen;
+  const done = instances.update(app.getPath("appData"), String(msg.id), patch);
+  if (!done) return { ok: false };
+  refreshInstanceName(); notifyPanel();
+  return { ok: true };
+}
+// Lanzador de macOS: una mini-app en ~/Applications que abre solo esa instancia (la misma técnica de «open -n» con su carpeta).
+async function createLauncher(id) {
+  if (process.platform !== "darwin" || !app.isPackaged) return { ok: false, error: "Solo disponible en la app instalada de macOS." };
+  const item = instances.list(app.getPath("appData")).find(i => i.id === id);
+  if (!item) return { ok: false };
+  const dir = process.env.USAGE_MONITOR_LAUNCHERS || path.join(os.homedir(), "Applications");
+  const file = path.join(dir, `AI Usage Monitor – ${item.name.replace(/[\/:]/g, "-")}.app`);
+  if (fs.existsSync(file)) return { ok: false, error: `Ya existe «${path.basename(file)}» en ${dir}.` };
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const bundle = path.resolve(process.execPath, "..", "..", "..");
+    const run = (cmd, args) => new Promise((resolve, reject) => require("child_process").execFile(cmd, args, (e, _o, err) => e ? reject(new Error(err || e.message)) : resolve()));
+    await run("/usr/bin/osacompile", ["-o", file, "-e", instances.launcherScript({ bundle, dataDir: item.dataDir })]);
+    await run("/usr/bin/codesign", ["--force", "--deep", "-s", "-", file]).catch(() => {});
+    shell.showItemInFolder(file);
+    return { ok: true, file };
+  } catch (e) { return { ok: false, error: e.message || String(e) }; }
+}
+function launchInstance(dataDir) {
+  const spec = instances.launchSpec({ platform: process.platform, packaged: app.isPackaged, execPath: process.execPath, appPath: app.getAppPath(), dataDir });
+  const child = require("child_process").spawn(spec.command, spec.args, { detached: true, stdio: "ignore", env: spec.env ? { ...process.env, ...spec.env } : process.env });
+  child.on("error", e => dialog.showErrorBox("No se pudo abrir la instancia", e.message));
+  child.unref();
+}
+async function cloneInstance(name) {
+  const parent = panelWin && !panelWin.isDestroyed() ? panelWin : undefined;
+  const { response } = await dialog.showMessageBox(parent, {
+    type: "question", title: "Clonar la app", message: "Crear otra instancia independiente",
+    detail: "Se abre junto a esta, con sus propios ajustes e historial. No hereda la sesión de claude.ai ni el token del servidor propio. ¿Copiar también el historial de uso?",
+    buttons: ["Clonar sin historial", "Clonar con historial", "Cancelar"], defaultId: 0, cancelId: 2
+  });
+  if (response === 2) return { ok: false, canceled: true };
+  try {
+    clearTimeout(saveTimer); saveTimer = null;
+    store.saveData(serialize(), settings.service);      // el historial que se copia incluye lo último leído
+    const made = instances.create({ appData: app.getPath("appData"), name: String(name || ""), settings, copyFrom: response === 1 ? app.getPath("userData") : null });
+    launchInstance(made.dataDir);
+    return { ok: true, name: made.name };
+  } catch (e) { return { ok: false, error: e.message || String(e) }; }
+}
+function openInstance(id) {
+  const item = instances.list(app.getPath("appData")).find(i => i.id === id);
+  if (!item || item.dataDir === app.getPath("userData")) return { ok: false };
+  launchInstance(item.dataDir);      // si ya está abierta, su panel pasa al frente (bloqueo de instancia única)
+  return { ok: true };
+}
+async function removeInstance(id) {
+  const appData = app.getPath("appData");
+  const item = instances.list(appData).find(i => i.id === id);
+  if (!item || item.main || item.dataDir === app.getPath("userData")) return { ok: false };
+  if (instances.isRunning(item.dataDir)) return { ok: false, error: `«${item.name}» está abierta: ciérrala antes de quitarla.` };
+  const parent = panelWin && !panelWin.isDestroyed() ? panelWin : undefined;
+  const { response } = await dialog.showMessageBox(parent, {
+    type: "warning", title: "Quitar instancia", message: `Quitar «${item.name}»`,
+    detail: "Puedes mover su historial y ajustes a la papelera (se pueden recuperar desde ahí) o solo quitarla de la lista y dejar sus datos donde están.",
+    buttons: ["Mover datos a la papelera", "Solo quitar de la lista", "Cancelar"], defaultId: 2, cancelId: 2
+  });
+  if (response === 2) return { ok: false, canceled: true };
+  try {
+    if (response === 0) await shell.trashItem(item.dataDir);
+    instances.unregister(appData, id);
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message || String(e) }; }
 }
 function updateSetting(key, value) {
   if (key === "updateChannel" && !updates.CHANNELS.includes(value)) return;
@@ -488,7 +599,7 @@ function menuTemplate() {
     ...lines, { type: "separator" },
     { label: "Abrir panel", click: () => showPanel() },
     { label: "Actualizar ahora", click: () => tick({ manual: true }) },
-    ...(settings.source === "web" ? [{ label: "Ventana de claude.ai…", click: showLogin }] : []),
+    ...(settings.service === "claude" && settings.source === "web" ? [{ label: "Ventana de claude.ai…", click: showLogin }] : []),
     { label: "Ajustes…", click: () => showPanel("settings") },
     ...(canSetup() && !app.isInApplicationsFolder() ? [{ label: "Mover a Aplicaciones…", click: () => offerMove(true) }] : []),
     ...(tray ? [{ type: "separator" }, { label: "Salir", click: () => app.quit() }] : [])   // en macOS el Dock ya trae «Salir»
@@ -529,7 +640,7 @@ function showPanel(view) {
   if (panelWin && !panelWin.isDestroyed() && view) panelWin.webContents.send("storage-changed", { panelView: { newValue: view } });
   if (!panelWin || panelWin.isDestroyed()) {
     panelWin = new BrowserWindow({
-      ...panelBounds(), useContentSize: true, minWidth: 340, minHeight: 420, title: "AI Usage Monitor", backgroundColor: "#0d0d0d",
+      ...panelBounds(), useContentSize: true, minWidth: 340, minHeight: 420, title: APP_NAME, backgroundColor: "#0d0d0d",
       webPreferences: { preload: path.join(__dirname, "panel-preload.js"), contextIsolation: false }
     });
     setupTaskbar(panelWin);
@@ -553,18 +664,18 @@ function storageSnapshot() {
     usageWeekly: persisted.weeklyLog,
     showAccountTag: settings.showAccountTag, accountTag: settings.accountTag,
     tagDx: settings.tagDx, tagDy: settings.tagDy, tagScale: settings.tagScale, tagAlpha: settings.tagAlpha,
-    appVersion: app.getVersion(), dataSource: settings.source, dataPriority: settings.priority, claudeCodeConnected: claudeCode.isConnected(),
+    instanceName, appVersion: app.getVersion(), service: settings.service, dataSource: settings.source, dataPriority: settings.priority, claudeCodeConnected: claudeCode.isConnected(),
     remoteUrl: remoteUrls().local, remoteUrlOnline: remoteUrls().online, remoteTokenSet: !!remoteToken(), remoteFromEnv: remoteFromEnv(),
-    serverVersion: settings.source === "remote" && remoteInfo ? remoteInfo.version : null, remoteVia: settings.source === "remote" && remoteInfo ? remoteInfo.via : null,
+    serverVersion: settings.service === "claude" && settings.source === "remote" && remoteInfo ? remoteInfo.version : null, remoteVia: settings.service === "claude" && settings.source === "remote" && remoteInfo ? remoteInfo.via : null,
     updateAdvice, updateCheck: settings.updateCheck, repoUrl: releases.repo,
     updateChannel: updateChannel(), canInstallUpdate: canSelfInstall(), updateSummary: settings.updateSummary, updateProgress: publicJob(),
-    alertsEnabled: settings.alerts, viewScope: settings.scope, badgeMode: settings.mode, iconShape: settings.shape, numberAlpha: settings.alpha,
+    alertsEnabled: settings.alerts, viewScope: settings.scope, projMode: settings.projMode, badgeMode: settings.mode, iconShape: settings.shape, numberAlpha: settings.alpha,
     numberScale: settings.numScale, numberDx: settings.numDx, numberDy: settings.numDy,
     pollSeconds: settings.pollSeconds, openAtLogin: app.getLoginItemSettings().openAtLogin,
     badgeStyle: "inside", numberInk: "auto", projectionEngine: "prob"
   };
 }
-const SETTING_KEYS = { showAccountTag: "showAccountTag", accountTag: "accountTag", tagDx: "tagDx", tagDy: "tagDy", tagScale: "tagScale", tagAlpha: "tagAlpha", viewScope: "scope", alertsEnabled: "alerts", badgeMode: "mode", iconShape: "shape", numberAlpha: "alpha", numberScale: "numScale", numberDx: "numDx", numberDy: "numDy", updateCheck: "updateCheck", updateChannel: "updateChannel", pollSeconds: "pollSeconds" };
+const SETTING_KEYS = { showAccountTag: "showAccountTag", accountTag: "accountTag", tagDx: "tagDx", tagDy: "tagDy", tagScale: "tagScale", tagAlpha: "tagAlpha", projMode: "projMode", viewScope: "scope", alertsEnabled: "alerts", badgeMode: "mode", iconShape: "shape", numberAlpha: "alpha", numberScale: "numScale", numberDx: "numDx", numberDy: "numDy", updateCheck: "updateCheck", updateChannel: "updateChannel", pollSeconds: "pollSeconds" };
 ipcMain.handle("storage-get", (_e, keys) => {
   const all = storageSnapshot();
   if (keys == null) return all;
@@ -587,6 +698,13 @@ ipcMain.handle("runtime-message", async (_e, message) => {
   if (message && message.type === "CONNECT_CLAUDE_CODE") { await connectClaudeCode(); return { ok: true }; }
   if (message && message.type === "DISCONNECT_CLAUDE_CODE") { await disconnectClaudeCode(); return { ok: true }; }
   if (message && message.type === "OPEN_LOGIN_WINDOW") { if (!win) createSessionWindow(); showLogin(); return { ok: true }; }
+  if (message && message.type === "SET_SERVICE") { setService(message.value); return { ok: true }; }
+  if (message && message.type === "INSTANCES") return { ok: true, items: instanceView() };
+  if (message && message.type === "INSTANCE_CLONE") return cloneInstance(message.name);
+  if (message && message.type === "INSTANCE_OPEN") return openInstance(String(message.id));
+  if (message && message.type === "INSTANCE_REMOVE") return removeInstance(String(message.id));
+  if (message && message.type === "INSTANCE_UPDATE") return updateInstance(message);
+  if (message && message.type === "INSTANCE_LAUNCHER") return createLauncher(String(message.id));
   if (message && message.type === "SET_SOURCE" && ["claude-code", "web", "remote", "oauth", "auto"].includes(message.value)) { updateSetting("source", message.value); return { ok: true }; }
   if (message && message.type === "SET_REMOTE") return setRemote(message);
   // Solo se copia un token generado en el panel (nada arbitrario al portapapeles).
@@ -606,7 +724,7 @@ async function importCsv() {
   try {
     const { persisted: merged, summary } = importer.mergeImport(persisted, r.filePaths);
     persisted = merged;
-    store.saveData(serialize());
+    store.saveData(serialize(), settings.service);
     render(true); refreshChrome(); notifyPanel();
     return { ok: true, summary };
   } catch (e) { return { ok: false, error: e.message || String(e) }; }
@@ -644,7 +762,7 @@ function createSessionWindow() {
   win.on("close", e => { if (!quitting) { e.preventDefault(); win.hide(); } });
   win.webContents.on("did-finish-load", () => { if (!busy && !MOCK) setTimeout(tick, 1500); });
   win.webContents.on("did-fail-load", (_e, code, desc, _url, isMainFrame) => {
-    if (!isMainFrame || code === -3) return;      // -3: navegación cancelada (normal al redirigir)
+    if (settings.service !== "claude" || !sourceOrder().includes("web") || !isMainFrame || code === -3) return;      // -3: navegación cancelada (normal al redirigir)
     errors++;
     persisted.state = { ...persisted.state, status: "error", error: `No se pudo cargar claude.ai (${desc}). ¿Hay conexión a internet?`, updatedAt: Date.now() };
     refreshChrome(); notifyPanel();
@@ -740,6 +858,7 @@ async function firstRunSetup() {
 app.whenReady().then(async () => {
   settings = store.loadSettings();
   persisted = initPersisted();
+  refreshInstanceName();
   await createIconWindow();
   if (SELFTEST) return selftest();
   const shotArg = process.argv.find(x => x.startsWith("--panel-shot="));
@@ -756,12 +875,12 @@ app.whenReady().then(async () => {
   if (process.platform === "win32") {
     // Windows no tiene Dock: el ícono dinámico va en la bandeja del sistema; clic abre el panel, clic derecho el menú.
     tray = new Tray((await drawDockIcon(iconParamsNow().params)).resize({ width: 32, height: 32, quality: "best" }));
-    tray.setToolTip("AI Usage Monitor");
+    tray.setToolTip(APP_NAME);
     tray.on("click", showPanel);
   }
   await render(true);
   refreshChrome(true);
-  if (MOCK || settings.source !== "web") tick();     // claude.ai espera a que cargue su ventana
+  if (MOCK || settings.service === "codex" || settings.source !== "web") tick();     // claude.ai espera a que cargue su ventana
   // Primera vez con Claude Code como fuente y sin conectar: se ofrece conectarlo una sola vez.
   if (!MOCK && sourceOrder().includes("claude-code") && !settings.connectPrompted && !claudeCode.isConnected()) { saveFlag("connectPrompted", true); showPanel(); }   // el panel trae la tarjeta «Conectar con Claude Code»
   if (!MOCK && sourceOrder().includes("web")) createSessionWindow();
@@ -769,9 +888,10 @@ app.whenReady().then(async () => {
   setTimeout(checkUpdates, 10000); setInterval(checkUpdates, UPDATE_CHECK_MS);
   afterUpdateStartup(); noteVersionChange(); refreshUpdaterCopy();
   firstRunSetup();
+  if (!MOCK) setTimeout(openCompanions, 1500);
   // Clic en el ícono del Dock abre el panel (se ignora el aviso inicial que macOS emite al arrancar).
   app.on("activate", () => { if (Date.now() - startedAt > 4000) showPanel(); });
 });
 app.on("second-instance", () => { if (app.isReady()) showPanel(); });      // abrir la app otra vez (p. ej. desde el menú Inicio) muestra el panel
-app.on("before-quit", () => { quitting = true; store.saveData(serialize()); });
+app.on("before-quit", () => { quitting = true; store.saveData(serialize(), settings.service); });
 app.on("window-all-closed", () => { /* la app vive en el Dock aunque no haya ventanas */ });

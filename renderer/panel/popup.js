@@ -16,7 +16,10 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const CHART_W = 400;
 const CHART_H = 190;
 
-const ui = { tab: "window", view: "chart", weekBack: 0, scope: "window" };   // scope: "window" (ventana de 5 h) o "week" (ciclo semanal)   // weekBack: cuántos ciclos semanales hacia atrás
+// Botón de la proyección: cada clic pasa al siguiente modo (actual → completa → ambas).
+const PROJ_ORDER = ["now", "plan", "both"];
+const PROJ_MODES = { now: ["Actual", "Solo la proyección desde ahora"], plan: ["Completa", "Solo el plan completo desde el inicio del ciclo"], both: ["Ambas", "La proyección actual y el plan completo a la vez"] };
+const ui = { tab: "window", view: "chart", weekBack: 0, scope: "window", projMode: "now" };   // projMode: "now" (proyección desde ahora), "plan" (plan desde el inicio del ciclo) o "both" (las dos a la vez)   // scope: "window" (ventana de 5 h) o "week" (ciclo semanal)   // weekBack: cuántos ciclos semanales hacia atrás
 let model = { state: {}, samples: [], now: Date.now() };
 
 const $ = id => document.getElementById(id);
@@ -75,7 +78,7 @@ const hideTip = () => { tip.hidden = true; };
 
 // ── Resumen ─────────────────────────────────────────────────────────────────
 // Nombre de la fuente que respondió (state.via), para el encabezado.
-const VIA_NAMES = { "claude-code": "Claude Code (archivo)", oauth: "Claude Code (cuenta)", web: "Claude.ai" };
+const VIA_NAMES = { codex: "Codex (sesiones locales)", "claude-code": "Claude Code (archivo)", oauth: "Claude Code (cuenta)", web: "Claude.ai" };
 function renderSummary() {
   const now = model.now;
   const connected = model.state.status === "connected";
@@ -229,65 +232,98 @@ function windowSpec() {
   if (!pts.length || pts[pts.length - 1].ts < s.updatedAt - 1000) pts.push({ ts: s.updatedAt, value: s.utilization });
   const last = pts[pts.length - 1];
   const proj = projection(s, now);
-  let end = null;
-  // Motor probabilístico: banda p10–p90 y mediana por bloque de 10 min (calculadas por el service worker).
-  const fc = s.forecast && s.forecast.engine === "prob" && s.forecast.band ? s.forecast : null;
-  const bandPts = fc ? fc.band.map(([min, lo, mid, hi]) => ({ ts: fc.at + min * MINUTE, lo, mid, hi })) : null;
-  if (fc) {
-    // Si la proyección llega al 100 %, termina ahí (no sigue plana hasta el reinicio): a la hora mediana de agotarlo
-    // cuando lo más probable es agotarlo, o donde la mediana de la banda toca el 100 % si no.
-    let cross = null;
-    for (let i = 1; i < bandPts.length && cross === null; i++) {
-      const a = bandPts[i - 1], b = bandPts[i];
-      // «Lleno» con el mismo umbral que el modelo (FULL_CAP, 99,5 %): la mediana puede quedarse en 99,9 sin tocar 100.
-      if (b.mid >= FULL_CAP) cross = a.mid >= FULL_CAP ? a.ts : a.ts + (b.ts - a.ts) * (FULL_CAP - a.mid) / (b.mid - a.mid);
+  const mode = ui.projMode;
+  const showReal = mode !== "plan";      // «Completa» muestra solo el plan: el uso real es de «Actual» y «Ambas»
+  // Una serie por proyección mostrada: «plan» (desde el inicio de la ventana, ámbar) y «now» (desde la última lectura, azul).
+  const mkSeries = plan => {
+    // Motor probabilístico: banda p10–p90 y mediana por bloque de 10 min (calculadas por el service worker).
+    const fc = plan ? windowPlan(model.blocks, t1)
+      : s.forecast && s.forecast.engine === "prob" && s.forecast.band ? s.forecast : null;
+    const start = plan ? { ts: t0, value: 0 } : last;
+    const bandPts = fc ? fc.band.map(([min, lo, mid, hi]) => ({ ts: fc.at + min * MINUTE, lo, mid, hi })) : null;
+    let end = null;
+    if (fc) {
+      // Si la proyección llega al 100 %, termina ahí (no sigue plana hasta el reinicio): a la hora mediana de agotarlo
+      // cuando lo más probable es agotarlo, o donde la mediana de la banda toca el 100 % si no.
+      let cross = null;
+      for (let i = 1; i < bandPts.length && cross === null; i++) {
+        const a = bandPts[i - 1], b = bandPts[i];
+        // «Lleno» con el mismo umbral que el modelo (FULL_CAP, 99,5 %): la mediana puede quedarse en 99,9 sin tocar 100.
+        if (b.mid >= FULL_CAP) cross = a.mid >= FULL_CAP ? a.ts : a.ts + (b.ts - a.ts) * (FULL_CAP - a.mid) / (b.mid - a.mid);
+      }
+      const hitTs = fc.hitQ && fc.pHit >= 0.5 && fc.hitQ[1] < t1 ? fc.hitQ[1] : cross !== null && cross < t1 ? cross : null;
+      end = hitTs !== null
+        ? { ts: Math.max(start.ts, hitTs), value: 100, hit: true, prob: true }
+        : { ts: t1, value: fc.finalQ[1], hit: false, label: `~${Math.round(fc.finalQ[1])} %` };
+    } else if (!plan && Number.isFinite(s.rate) && Number.isFinite(proj.valueAtReset)) {
+      end = proj.rising && proj.willHit
+        ? { ts: proj.hitAt, value: 100, hit: true }
+        : { ts: t1, value: proj.valueAtReset, hit: false };
     }
-    const hitTs = fc.hitQ && fc.pHit >= 0.5 && fc.hitQ[1] < t1 ? fc.hitQ[1] : cross !== null && cross < t1 ? cross : null;
-    end = hitTs !== null
-      ? { ts: Math.max(last.ts, hitTs), value: 100, hit: true, prob: true }
-      : { ts: t1, value: fc.finalQ[1], hit: false, label: `~${Math.round(fc.finalQ[1])} %` };
-  } else if (Number.isFinite(s.rate) && Number.isFinite(proj.valueAtReset)) {
-    end = proj.rising && proj.willHit
-      ? { ts: proj.hitAt, value: 100, hit: true }
-      : { ts: t1, value: proj.valueAtReset, hit: false };
-  }
-  const bandAt = t => {
-    let i = 0;
-    while (i < bandPts.length - 1 && bandPts[i + 1].ts < t) i++;
-    const a = bandPts[i], b = bandPts[Math.min(i + 1, bandPts.length - 1)];
-    const f = b.ts === a.ts ? 0 : Math.min(1, Math.max(0, (t - a.ts) / (b.ts - a.ts)));
-    return { lo: a.lo + (b.lo - a.lo) * f, mid: a.mid + (b.mid - a.mid) * f, hi: a.hi + (b.hi - a.hi) * f };
+    const bandAt = t => {
+      let i = 0;
+      while (i < bandPts.length - 1 && bandPts[i + 1].ts < t) i++;
+      const a = bandPts[i], b = bandPts[Math.min(i + 1, bandPts.length - 1)];
+      const f = b.ts === a.ts ? 0 : Math.min(1, Math.max(0, (t - a.ts) / (b.ts - a.ts)));
+      return { lo: a.lo + (b.lo - a.lo) * f, mid: a.mid + (b.mid - a.mid) * f, hi: a.hi + (b.hi - a.hi) * f };
+    };
+    return { plan, cls: plan ? " plan" : "", label: plan ? "Plan de la ventana" : "Proyección", fc, start, bandPts, end, bandAt };
   };
+  const series = [...(mode !== "now" ? [mkSeries(true)] : []), ...(mode !== "plan" ? [mkSeries(false)] : [])];
+  const planS = series.find(S => S.plan), nowS = series.find(S => !S.plan);
+  // En «Ambas» solo la proyección actual lleva banda: dos bandas superpuestas recargan el gráfico (el plan va como línea).
+  const hasBand = S => !!S.bandPts && !(mode === "both" && S.plan);
+  const mainS = nowS || planS;      // la que manda tras el último punto
   const ref = t => Math.min(100, Math.max(0, (t - t0) / WINDOW_MS * 100));
 
+  // Valor de una serie en t (null si no la cubre): el plan cubre toda la ventana; la proyección actual, solo después del último punto.
+  const at = (S, t) => {
+    if (S.bandPts && (S.plan || t > last.ts)) {
+      const b = S.bandAt(t);
+      return { value: b.mid, lo: b.lo, hi: b.hi, band: true };
+    }
+    if (S.end && !S.plan && t > last.ts) {
+      const f = Math.min(1, (t - last.ts) / Math.max(1, S.end.ts - last.ts));
+      return { value: last.value + (S.end.value - last.value) * f, band: false };
+    }
+    return null;
+  };
+  // Posición del cursor: sobre la proyección que manda en ese instante, o sobre el punto real más cercano.
   const valueAt = t => {
-    if (bandPts && t > last.ts) {
-      const b = bandAt(t);
-      return { t, value: b.mid, lo: b.lo, hi: b.hi, kind: "band" };
-    }
-    if (end && t > last.ts) {
-      const f = Math.min(1, (t - last.ts) / Math.max(1, end.ts - last.ts));
-      return { t, value: last.value + (end.value - last.value) * f, kind: "proj" };
-    }
+    const S = t > last.ts ? mainS : mode === "plan" ? planS : null;
+    const r = S && at(S, t);
+    if (r) return { t, value: r.value };
     let best = pts[0];
     for (const p of pts) if (Math.abs(p.ts - t) < Math.abs(best.ts - t)) best = p;
-    return { t: best.ts, value: best.value, kind: "actual" };
+    return { t: best.ts, value: best.value };
   };
 
   const rows = [];
-  if (bandPts) {
-    for (const b of bandPts.slice(1).reverse()) rows.push([`${fmtClock(b.ts)} (proy.)`, `~${fmtPct(b.mid, 0)} (${Math.round(b.lo)}–${Math.round(b.hi)} %)`]);
-  } else if (end) rows.push([end.hit ? `Límite · ${fmtClock(end.ts)}` : `Reinicio · ${fmtClock(end.ts)}`, `~${fmtPct(end.value, 0)} (proyección)`]);
-  for (const p of pts.slice().reverse().slice(0, 120)) rows.push([new Date(p.ts).toLocaleTimeString(LOCALE), fmtPct(p.value, 1)]);
+  for (const S of series) {
+    if (S.plan && S.fc) {
+      rows.push(["Plan · al reinicio", `~${fmtPct(S.fc.finalQ[1], 0)} (${Math.round(S.fc.finalQ[0])}–${Math.round(S.fc.finalQ[2])} %)`]);
+      if (S.fc.hitQ) rows.push(["Plan · hora de agotamiento (si ocurre)", `${fmtClock(S.fc.hitQ[1])} (${Math.round(S.fc.pHit * 100)} % prob.)`]);
+      rows.push(["Plan · inicio", `${fmtClock(t0)} · 0 %`]);
+    }
+    if (S.bandPts) {
+      for (const b of S.bandPts.slice(1).reverse()) rows.push([`${fmtClock(b.ts)} (${S.plan ? "plan" : "proy."})`, `~${fmtPct(b.mid, 0)} (${Math.round(b.lo)}–${Math.round(b.hi)} %)`]);
+    } else if (S.end) rows.push([S.end.hit ? `Límite · ${fmtClock(S.end.ts)}` : `Reinicio · ${fmtClock(S.end.ts)}`, `~${fmtPct(S.end.value, 0)} (proyección)`]);
+  }
+  if (showReal) for (const p of pts.slice().reverse().slice(0, 120)) rows.push([new Date(p.ts).toLocaleTimeString(LOCALE), fmtPct(p.value, 1)]);
+
+  const legend = showReal ? [{ cls: "", text: "Uso" }] : [];
+  for (const S of series) {
+    const detail = S.plan && S.fc ? ` · ~${fmtPct(S.fc.finalQ[1], 0)} al cierre${S.fc.hitQ && S.fc.pHit >= 0.5 ? ` · límite ${fmtClock(S.fc.hitQ[1])}` : ""}` : "";
+    legend.push({ cls: "dashed" + S.cls, text: S.label + detail });
+    if (hasBand(S)) legend.push({ cls: "band-key" + S.cls, text: "Rango probable" });
+  }
+  legend.push({ cls: "ref-key", text: "Ritmo parejo" });
 
   return {
     head: ["Hora", "Uso"],
     rows,
-    legend: (bandPts
-      ? [{ cls: "", text: "Uso" }, { cls: "dashed", text: "Proyección" }, { cls: "band-key", text: "Rango probable" }, { cls: "ref-key", text: "Ritmo parejo" }]
-      : [{ cls: "", text: "Uso" }, { cls: "dashed", text: "Proyección" }, { cls: "ref-key", text: "Ritmo parejo" }]
-    ),
-    caption: "",
+    legend,
+    caption: planS && planS.fc ? planS.fc.why : "",
     draw(host) {
       const m = { l: 34, r: 12, t: 24, b: 22 };
       const pw = CHART_W - m.l - m.r, ph = CHART_H - m.t - m.b;
@@ -313,29 +349,37 @@ function windowSpec() {
       svg("line", { class: "ref", x1: x(t0), y1: y(0), x2: x(t1), y2: y(100) }, root);
       const shown = rampSeries(pts);
       const path = shown.map((p, i) => `${i ? "L" : "M"}${x(p.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join("");
-      if (pts.length > 1) {
-        svg("path", { class: "area", d: `${path}L${x(last.ts).toFixed(1)},${y(0)}L${x(pts[0].ts).toFixed(1)},${y(0)}Z` }, root);
+      if (showReal && pts.length > 1) {
+        if (mode === "now") svg("path", { class: "area", d: `${path}L${x(last.ts).toFixed(1)},${y(0)}L${x(pts[0].ts).toFixed(1)},${y(0)}Z` }, root);   // el relleno taparía el plan
         svg("path", { class: "line", d: path }, root);
       }
-      if (bandPts) {
-        // La banda sigue hasta el reinicio aunque la línea termine en el 100 %: su parte baja es lo que aún podría no agotarse.
-        const up = bandPts.map(b => `${x(b.ts).toFixed(1)},${y(b.hi).toFixed(1)}`);
-        const down = bandPts.map(b => `${x(b.ts).toFixed(1)},${y(b.lo).toFixed(1)}`).reverse();
-        svg("path", { class: "band", d: `M${up.join("L")}L${down.join("L")}Z` }, root);
-        const mids = end.prob
-          ? bandPts.slice(1).filter(b => b.ts < end.ts).map(b => ({ ts: b.ts, value: Math.min(100, b.mid) })).concat({ ts: end.ts, value: 100 })
-          : bandPts.slice(1).map(b => ({ ts: b.ts, value: b.mid }));
-        svg("path", { class: "proj", d: "M" + [last].concat(mids).map(p => `${x(p.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join("L") }, root);
-      } else if (end) {
-        svg("path", { class: "proj", d: `M${x(last.ts).toFixed(1)},${y(last.value).toFixed(1)}L${x(end.ts).toFixed(1)},${y(end.value).toFixed(1)}` }, root);
+      for (const S of series) {
+        const { bandPts, end, start, cls } = S;
+        if (bandPts) {
+          // La banda sigue hasta el reinicio aunque la línea termine en el 100 %: su parte baja es lo que aún podría no agotarse.
+          if (hasBand(S)) {
+            const up = bandPts.map(b => `${x(b.ts).toFixed(1)},${y(b.hi).toFixed(1)}`);
+            const down = bandPts.map(b => `${x(b.ts).toFixed(1)},${y(b.lo).toFixed(1)}`).reverse();
+            svg("path", { class: "band" + cls, d: `M${up.join("L")}L${down.join("L")}Z` }, root);
+          }
+          const mids = end.prob
+            ? bandPts.slice(1).filter(b => b.ts < end.ts).map(b => ({ ts: b.ts, value: Math.min(100, b.mid) })).concat({ ts: end.ts, value: 100 })
+            : bandPts.slice(1).map(b => ({ ts: b.ts, value: b.mid }));
+          svg("path", { class: "proj" + cls, d: "M" + [start].concat(mids).map(p => `${x(p.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join("L") }, root);
+        } else if (end) {
+          svg("path", { class: "proj" + cls, d: `M${x(last.ts).toFixed(1)},${y(last.value).toFixed(1)}L${x(end.ts).toFixed(1)},${y(end.value).toFixed(1)}` }, root);
+        }
       }
+
+      if (mode === "both" && pts.length > 1) svg("path", { class: "line", d: path }, root);   // el uso real queda por encima de las bandas
 
       const cross = svg("line", { class: "cross", y1: m.t, y2: m.t + ph, visibility: "hidden" }, root);
       const hoverDot = svg("circle", { class: "dot", r: 4, visibility: "hidden" }, root);
-      svg("circle", { class: "dot", r: 4, cx: x(last.ts), cy: y(last.value) }, root);
-      if (end) {
-        const endDot = svg("circle", { class: `dot ${end.hit ? "critical" : ""}`, r: 4, cx: x(end.ts), cy: y(end.value) }, root);
-        const text = end.hit ? `100% · ${fmtClock(end.ts)}` : `~${fmtPct(end.value, 0)}`;
+      if (showReal) svg("circle", { class: "dot", r: 4, cx: x(last.ts), cy: y(last.value) }, root);
+      for (const S of series) {
+        const { fc, end } = S;
+        if (!end) continue;
+        const endDot = svg("circle", { class: `dot ${end.hit ? "critical" : ""}${S.cls}`, r: 4, cx: x(end.ts), cy: y(end.value) }, root);
         // Motor probabilístico: punto rojo en la hora más probable de agotarlo (si se agota), solo con la hora.
         // Si la proyección termina en el 100 %, su punto final es el único rojo, con su hora.
         if (end.prob || (fc && fc.hitQ && fc.pHit >= 0.25)) {
@@ -367,17 +411,28 @@ function windowSpec() {
       const show = (t, clientX, clientY) => {
         const v = valueAt(t);
         // Pasado el punto rojo la línea ya terminó en el 100 %: sin mediana ni punto, pero sí el rango y el ritmo parejo.
-        const pastEnd = end && end.prob && t > end.ts;
+        const pastEnd = S => S.end && S.end.prob && t > S.end.ts;
+        const dotS = t > last.ts ? mainS : mode === "plan" ? planS : null;
         cross.setAttribute("x1", x(v.t)); cross.setAttribute("x2", x(v.t)); cross.setAttribute("visibility", "visible");
-        hoverDot.setAttribute("cx", x(v.t)); hoverDot.setAttribute("cy", y(v.value)); hoverDot.setAttribute("visibility", pastEnd ? "hidden" : "visible");
-        const rowsTip = pastEnd
-          ? (v.kind === "band" ? [{ key: "band-key", value: fmtRange(v.lo, v.hi), name: "Rango 80 %" }] : [])
-          : v.kind === "band"
-          ? [{ key: "dashed", value: `~${fmtPct(v.value, 0)}`, name: "Mediana" },
-             { key: "band-key", value: fmtRange(v.lo, v.hi), name: "Rango 80 %" }]
-          : [v.kind === "actual"
-            ? { key: "", value: fmtPct(v.value, 1), name: "Uso" }
-            : { key: "dashed", value: `~${fmtPct(v.value, 1)}`, name: "Proyección" }];
+        hoverDot.setAttribute("cx", x(v.t)); hoverDot.setAttribute("cy", y(v.value)); hoverDot.setAttribute("visibility", dotS && pastEnd(dotS) ? "hidden" : "visible");
+        const rowsTip = [];
+        let covered = false;
+        for (const S of series) {
+          const r = at(S, t);
+          if (!r) continue;
+          covered = true;
+          if (pastEnd(S)) { if (r.band && hasBand(S)) rowsTip.push({ key: "band-key" + S.cls, value: fmtRange(r.lo, r.hi), name: "Rango 80 %" }); continue; }
+          if (r.band) {
+            rowsTip.push({ key: "dashed" + S.cls, value: `~${fmtPct(r.value, 0)}`, name: S.plan ? S.label : "Mediana" });
+            if (hasBand(S)) rowsTip.push({ key: "band-key" + S.cls, value: fmtRange(r.lo, r.hi), name: "Rango 80 %" });
+          }
+          else rowsTip.push({ key: "dashed" + S.cls, value: `~${fmtPct(r.value, 1)}`, name: "Proyección" });
+        }
+        if (showReal && (t <= last.ts || !covered)) {
+          let actual = pts[0];
+          for (const p of pts) if (planS ? p.ts <= t : Math.abs(p.ts - t) < Math.abs(actual.ts - t)) actual = p;
+          rowsTip.push({ key: "", value: fmtPct(actual.value, 1), name: planS && t <= last.ts ? "Uso real" : "Uso" });
+        }
         showTip(clientX, clientY, fmtClock(v.t), rowsTip.concat({ key: "ref-key", value: fmtPct(ref(v.t), 0), name: "Ritmo parejo" }));
       };
       const hide = () => {
@@ -391,8 +446,8 @@ function windowSpec() {
       root.addEventListener("pointermove", e => show(toTime(e.clientX), e.clientX, e.clientY));
       root.addEventListener("pointerleave", hide);
       // Teclado: mismas lecturas que con el puntero.
-      const stops = pts.map(p => p.ts).concat(end ? [end.ts] : []);
-      let k = stops.length - 1 - (end ? 1 : 0);
+      const stops = mode === "plan" && planS.bandPts ? planS.bandPts.map(b => b.ts) : pts.map(p => p.ts).concat(mainS && mainS.end ? [mainS.end.ts] : []);
+      let k = stops.length - 1 - (mainS && mainS.end ? 1 : 0);
       root.addEventListener("keydown", e => {
         if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
         e.preventDefault();
@@ -457,7 +512,7 @@ function hoursSpec() {
   const buckets = hourlyConsumption(model.samples, model.now, 24);
   const total = buckets.reduce((a, b) => a + b.pp, 0);
   if (!model.samples.length || total === 0 && model.samples.length < 3) {
-    return emptySpec("Aún no hay consumo registrado. Se irá llenando mientras uses Claude.");
+    return emptySpec(`Aún no hay consumo registrado. Se irá llenando mientras uses ${ui.service}.`);
   }
   const peak = buckets.reduce((best, b, i) => (b.pp > buckets[best].pp ? i : best), 0);
   const { max, step } = niceMax(Math.max(...buckets.map(b => b.pp)));
@@ -548,6 +603,13 @@ function renderChart() {
   toggle.hidden = !spec.head;      // sin datos no hay tabla que mostrar
   toggle.setAttribute("aria-pressed", String(ui.view === "table"));
   toggle.textContent = ui.view === "table" ? "Ver gráfico" : "Ver tabla";
+  $("full-projection").hidden = ui.scope !== "week" && ui.tab !== "window";
+  const [modeText, modeTip] = PROJ_MODES[ui.projMode];
+  const projBtn = $("full-projection");
+  projBtn.textContent = modeText;
+  projBtn.title = `${modeTip}. Clic para cambiar.`;
+  projBtn.setAttribute("aria-label", `Proyección: ${modeTip}. Clic para cambiar.`);
+  projBtn.setAttribute("aria-pressed", String(ui.projMode !== "now"));
   const nav = $("week-nav");
   nav.hidden = ui.scope !== "week" || !ui.weekNav;
   $("tabs").hidden = ui.scope === "week";
@@ -569,7 +631,7 @@ function weekSpec() {
   const cycle = cycles[cycles.length - 1 - ui.weekBack];
   ui.weekNav = { prev: ui.weekBack < cycles.length - 1, next: ui.weekBack > 0,
     range: cycle ? `${fmtDay(cycle[1] - WEEK_MS)} – ${fmtDay(cycle[1])}${ui.weekBack === 0 ? " (actual)" : ""}` : "" };
-  if (!cycle) return emptySpec("Aún no hay datos semanales. Se irán llenando mientras uses Claude.");
+  if (!cycle) return emptySpec(`Aún no hay datos semanales. Se irán llenando mientras uses ${ui.service}.`);
   const t1 = cycle[1], t0 = t1 - WEEK_MS, now = model.now;
   let top = 0;   // el uso semanal no baja dentro de un ciclo; el máximo acumulado quita el vaivén entre fuentes
   const pts = cycle[3].map(([ts, value]) => ({ ts, value: (top = Math.max(top, value)) })).filter(p => p.ts >= t0 - HOUR);
@@ -581,23 +643,31 @@ function weekSpec() {
     for (const p of pts) { if (p.ts <= t) v = p.value; else break; }
     return v;
   };
-  // Proyección por perfil horario (laboral / fin de semana); sin datos suficientes, el ritmo medio del ciclo hasta ahora.
-  let proj = null;
-  if (t1 > now && tEnd - t0 > 12 * HOUR && last.value > 0 && last.value < 100) {
-    const wf = weeklyForecast(log, cycle, now);
+  // Una proyección por serie mostrada: «plan» (desde el inicio del ciclo, ámbar) y «now» (desde la última lectura, azul).
+  // Por perfil horario (laboral / fin de semana); sin datos suficientes, la proyección actual usa el ritmo medio del ciclo hasta ahora.
+  const mode = ui.projMode;
+  const showReal = mode !== "plan";      // «Completa» muestra solo el plan: el uso real es de «Actual» y «Ambas»
+  const mkProj = plan => {
+    if (!(plan || t1 > now && tEnd - t0 > 12 * HOUR && last.value > 0 && last.value < 100)) return null;
+    const wf = plan ? weeklyPlan(log, cycle) : weeklyForecast(log, cycle, now);
+    const meta = { plan, cls: plan ? " plan" : "", label: plan ? "Plan de la semana" : "Proyección" };
     if (wf) {
-      wf.points[0] = { ts: tEnd, value: last.value };
+      if (!plan) wf.points[0] = { ts: tEnd, value: last.value };
       const e = wf.points[wf.points.length - 1];
-      proj = { points: wf.points, band: wf.band, series: wf.band, ts: e.ts, value: e.value, hit: wf.hit, learning: wf.learning, cycles: wf.cycles, pHit: wf.pHit, hitQ: wf.hitQ, finalQ: wf.finalQ };
-    } else {
-      const rate = last.value / (tEnd - t0), hitTs = tEnd + (100 - last.value) / rate;
-      const e = hitTs < t1 ? { ts: hitTs, value: 100 } : { ts: t1, value: last.value + rate * (t1 - tEnd) };
-      proj = { points: [{ ts: tEnd, value: last.value }, e], series: { ts: [tEnd, e.ts], mid: [last.value, e.value], lo: null, hi: null }, ts: e.ts, value: e.value, hit: hitTs < t1, linear: true };
+      return { ...meta, points: wf.points, band: wf.band, series: wf.band, ts: e.ts, value: e.value, hit: wf.hit, learning: wf.learning, cycles: wf.cycles, pHit: wf.pHit, hitQ: wf.hitQ, finalQ: wf.finalQ };
     }
-  }
-  // Mediana y rango de la proyección en el instante t (interpolación entre puntos; la franja llega hasta el reinicio).
-  const projAt = t => {
-    const sr = proj.series;
+    if (plan) return null;
+    const rate = last.value / (tEnd - t0), hitTs = tEnd + (100 - last.value) / rate;
+    const e = hitTs < t1 ? { ts: hitTs, value: 100 } : { ts: t1, value: last.value + rate * (t1 - tEnd) };
+    return { ...meta, points: [{ ts: tEnd, value: last.value }, e], series: { ts: [tEnd, e.ts], mid: [last.value, e.value], lo: null, hi: null }, ts: e.ts, value: e.value, hit: hitTs < t1, linear: true };
+  };
+  const projs = [mode !== "now" ? mkProj(true) : null, mode !== "plan" ? mkProj(false) : null].filter(Boolean);
+  const planP = projs.find(P => P.plan), nowP = projs.find(P => !P.plan);
+  // En «Ambas» solo la proyección actual lleva banda: dos bandas superpuestas recargan el gráfico (el plan va como línea).
+  const hasBand = P => !!P.band && !(mode === "both" && P.plan);
+  // Mediana y rango de la proyección P en el instante t (interpolación entre puntos; la franja llega hasta el reinicio).
+  const projAt = (P, t) => {
+    const sr = P.series;
     for (let i = 1; i < sr.ts.length; i++) {
       if (t > sr.ts[i]) continue;
       const f = (t - sr.ts[i - 1]) / Math.max(1, sr.ts[i] - sr.ts[i - 1]), mix = a => a[i - 1] + (a[i] - a[i - 1]) * f;
@@ -606,7 +676,10 @@ function weekSpec() {
     const e = sr.ts.length - 1;
     return { value: sr.mid[e], lo: sr.lo ? sr.lo[e] : null, hi: sr.hi ? sr.hi[e] : null };
   };
-  const projEnd = () => proj.series.ts[proj.series.ts.length - 1];
+  const projEnd = P => P.series.ts[P.series.ts.length - 1];
+  // El plan cubre todo el ciclo; la proyección actual, solo después del último punto.
+  const covers = (P, t) => P.plan || t > tEnd;
+  const mainP = nowP || planP;
 
   // Días locales que cruzan el ciclo, recortados a [t0, t1].
   const days = [];
@@ -625,13 +698,26 @@ function weekSpec() {
   const cap = past ? `Cerró en ${fmtPct(cycle[2], 0)}.` : "";
 
   const rows = [];
-  if (proj) rows.push([proj.hit ? `Límite · ${wkday(proj.ts)}` : `Reinicio · ${wkday(proj.ts)}`, `~${fmtPct(proj.value, 0)} (proyección)`]);
-  for (const p of pts.slice().reverse().slice(0, 120)) rows.push([wkday(p.ts), fmtPct(p.value, 1)]);
+  if (planP) {
+    rows.push(["Plan · al reinicio", `~${fmtPct(planP.finalQ[1], 0)} (${Math.round(planP.finalQ[0])}–${Math.round(planP.finalQ[2])} %)`]);
+    if (planP.hitQ) rows.push(["Plan · hora de agotamiento (si ocurre)", `${wkday(planP.hitQ[1])} (${Math.round(planP.pHit * 100)} % prob.)`]);
+    for (let i = planP.band.ts.length - 1; i >= 0; i--) rows.push([`Plan · ${wkday(planP.band.ts[i])}`, `~${fmtPct(planP.band.mid[i], 0)} (${Math.round(planP.band.lo[i])}–${Math.round(planP.band.hi[i])} %)`]);
+  }
+  if (nowP) rows.push([nowP.hit ? `Límite · ${wkday(nowP.ts)}` : `Reinicio · ${wkday(nowP.ts)}`, `~${fmtPct(nowP.value, 0)} (proyección)`]);
+  if (showReal) for (const p of pts.slice().reverse().slice(0, 120)) rows.push([wkday(p.ts), fmtPct(p.value, 1)]);
+  const legend = showReal ? [{ cls: "", text: "Uso" }] : [];
+  for (const P of projs) {
+    const detail = P.plan ? ` · ~${fmtPct(P.finalQ[1], 0)} al cierre${P.hitQ && P.pHit >= 0.5 ? ` · límite ${wkday(P.hitQ[1])}` : ""}` : "";
+    legend.push({ cls: "dashed" + P.cls, text: P.label + detail });
+    if (hasBand(P)) legend.push({ cls: "band-key" + P.cls, text: "Rango 80 %" });
+  }
+  legend.push({ cls: "ref-key", text: "Ritmo parejo" });
+  if (cap) legend.push({ cls: "note", text: cap });
   return {
     head: ["Momento", "Uso"],
     rows,
-    legend: [{ cls: "", text: "Uso" }, ...(proj ? [{ cls: "dashed", text: "Proyección" }, ...(proj.band ? [{ cls: "band-key", text: "Rango 80 %" }] : [])] : []), { cls: "ref-key", text: "Ritmo parejo" }, ...(cap ? [{ cls: "note", text: cap }] : [])],   // el cierre va en la misma fila que la leyenda
-    caption: "",
+    legend,
+    caption: mode !== "now" && !planP ? "Sin historial previo suficiente para calcular el plan semanal." : "",
     draw(host) {
       const m = { l: 34, r: 12, t: 24, b: 22 };
       const pw = CHART_W - m.l - m.r, ph = CHART_H - m.t - m.b;
@@ -640,7 +726,8 @@ function weekSpec() {
       const root = svg("svg", { viewBox: `0 0 ${CHART_W} ${CHART_H}`, tabindex: 0, role: "img",
         "aria-label": "Uso semanal acumulado a lo largo del ciclo, con una franja por día." }, host);
       svg("text", { class: "tick edge", x: m.l + pw, y: 12, "text-anchor": "end" }, root).textContent = `Reinicio ${wkday(t1)}`;
-      if (proj && proj.hit) svg("text", { class: "tick edge", x: m.l, y: 12 }, root).textContent = `Límite ${wkday(proj.ts)}`;
+      const hitP = nowP && nowP.hit ? nowP : planP && planP.hit ? planP : null;
+      if (hitP) svg("text", { class: "tick edge", x: m.l, y: 12 }, root).textContent = `Límite ${wkday(hitP.ts)}`;
         days.forEach((d, i) => {
         if (i % 2 === 0) svg("rect", { class: "day-band", x: x(d.a), y: m.t, width: x(d.b) - x(d.a), height: ph }, root);
         const wide = x(d.b) - x(d.a) > 22;
@@ -653,31 +740,41 @@ function weekSpec() {
       }
       svg("line", { class: "ref", x1: x(t0), y1: y(0), x2: x(t1), y2: y(100) }, root);
       const path = pts.map((p, i) => `${i ? "L" : "M"}${x(p.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join("");
-      svg("path", { class: "area", d: `${path}L${x(tEnd).toFixed(1)},${y(0)}L${x(pts[0].ts).toFixed(1)},${y(0)}Z` }, root);
-      svg("path", { class: "line", d: path }, root);
-      if (proj) {
-        if (proj.band) {
-          const up = proj.band.ts.map((ts, i) => `${x(ts).toFixed(1)},${y(proj.band.hi[i]).toFixed(1)}`);
-          const down = proj.band.ts.map((ts, i) => `${x(ts).toFixed(1)},${y(proj.band.lo[i]).toFixed(1)}`).reverse();
-          svg("path", { class: "band", d: `M${up.join("L")}L${down.join("L")}Z` }, root);
+      if (mode === "now") svg("path", { class: "area", d: `${path}L${x(tEnd).toFixed(1)},${y(0)}L${x(pts[0].ts).toFixed(1)},${y(0)}Z` }, root);   // el relleno taparía el plan
+      if (showReal) svg("path", { class: "line", d: path }, root);
+      for (const P of projs) {
+        if (hasBand(P)) {
+          const up = P.band.ts.map((ts, i) => `${x(ts).toFixed(1)},${y(P.band.hi[i]).toFixed(1)}`);
+          const down = P.band.ts.map((ts, i) => `${x(ts).toFixed(1)},${y(P.band.lo[i]).toFixed(1)}`).reverse();
+          svg("path", { class: "band" + P.cls, d: `M${up.join("L")}L${down.join("L")}Z` }, root);
         }
-        svg("path", { class: "proj", d: proj.points.map((p, i) => `${i ? "L" : "M"}${x(p.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join("") }, root);
-        svg("circle", { class: `dot${proj.hit ? " critical" : ""}`, r: 4, cx: x(proj.ts), cy: y(proj.value) }, root);
+        svg("path", { class: "proj" + P.cls, d: P.points.map((p, i) => `${i ? "L" : "M"}${x(p.ts).toFixed(1)},${y(p.value).toFixed(1)}`).join("") }, root);
+        svg("circle", { class: `dot${P.hit ? " critical" : ""}${P.cls}`, r: 4, cx: x(P.ts), cy: y(P.value) }, root);
       }
       const cross = svg("line", { class: "cross", y1: m.t, y2: m.t + ph, visibility: "hidden" }, root);
       const hoverDot = svg("circle", { class: "dot", r: 4, visibility: "hidden" }, root);
-      svg("circle", { class: "dot", r: 4, cx: x(tEnd), cy: y(last.value) }, root);
+      if (mode === "both") svg("path", { class: "line", d: path }, root);   // el uso real queda por encima de las bandas
+      if (showReal) svg("circle", { class: "dot", r: 4, cx: x(tEnd), cy: y(last.value) }, root);
 
       const show = (t, clientX, clientY) => {
-        t = Math.min(proj ? projEnd() : tEnd, Math.max(pts[0].ts, t));
-        const projected = proj && t > tEnd;
-        const pr = projected ? projAt(t) : null, v = projected ? pr.value : valueAt(t);
+        const limit = projs.length ? Math.max(...projs.map(projEnd)) : tEnd;
+        t = Math.min(limit, Math.max(mode !== "now" ? t0 : pts[0].ts, t));
+        const rowsTip = [];
+        let dotValue = null;
+        for (const P of projs) {
+          if (!covers(P, t)) continue;
+          const pr = projAt(P, t);
+          if (dotValue === null || P === (t > tEnd ? mainP : planP)) dotValue = pr.value;
+          rowsTip.push({ key: "dashed" + P.cls, value: `~${fmtPct(pr.value, 0)}`, name: P.label });
+          if (pr.lo !== null && hasBand(P)) rowsTip.push({ key: "band-key" + P.cls, value: `${Math.round(pr.lo)}–${Math.round(pr.hi)} %`, name: "Rango 80 %" });
+        }
+        const covered = rowsTip.length > 0;
+        const v = covered && (t > tEnd || mode === "plan") ? dotValue : valueAt(t);
+        if (showReal && t >= pts[0].ts && t <= tEnd && (planP || !covered)) rowsTip.push({ key: "", value: fmtPct(valueAt(t), 1), name: planP ? "Uso real" : "Uso semanal" });
+        const day = days.find(d => t >= d.a && t < d.b) || days[days.length - 1], g = gain(day);
         cross.setAttribute("x1", x(t)); cross.setAttribute("x2", x(t)); cross.setAttribute("visibility", "visible");
         hoverDot.setAttribute("cx", x(t)); hoverDot.setAttribute("cy", y(v)); hoverDot.setAttribute("visibility", "visible");
-        const day = days.find(d => t >= d.a && t < d.b) || days[days.length - 1], g = gain(day);
-        const rowsTip = [projected ? { key: "dashed", value: `~${fmtPct(v, 0)}`, name: "Proyección" } : { key: "", value: fmtPct(v, 1), name: "Uso semanal" }];
-        if (projected && pr.lo !== null) rowsTip.push({ key: "band-key", value: `${Math.round(pr.lo)}–${Math.round(pr.hi)} %`, name: "Rango 80 %" });
-        if (!projected && g !== null) rowsTip.push({ key: "ref-key", value: `+${num(g)} pp`, name: "ese día" });
+        if (!covered && g !== null) rowsTip.push({ key: "ref-key", value: `+${num(g)} pp`, name: "ese día" });
         showTip(clientX, clientY, `${dayLabel(t)} · ${fmtClock(t)}`, rowsTip);
       };
       const hide = () => { cross.setAttribute("visibility", "hidden"); hoverDot.setAttribute("visibility", "hidden"); hideTip(); };
@@ -699,7 +796,9 @@ function renderAll() {
 }
 const fmtDay = ts => new Date(ts).toLocaleDateString(LOCALE, { day: "numeric", month: "short" });
 async function load() {
-  const data = await chrome.storage.local.get([STATE_KEY, SAMPLES_KEY, ALERTS_KEY, BADGE_KEY, ICON_SHAPE_KEY, NUMBER_ALPHA_KEY, NUMBER_SCALE_KEY, NUMBER_DX_KEY, NUMBER_DY_KEY, BLOCKS_KEY, WINDOWS_KEY, FLOG_KEY, WEEKLY_KEY, "viewScope", "appVersion", "dataSource", "dataPriority", "claudeCodeConnected", "remoteUrl", "remoteUrlOnline", "remoteTokenSet", "remoteFromEnv", "serverVersion", "remoteVia", "updateAdvice", "updateCheck", "repoUrl", "updateChannel", "canInstallUpdate", "updateSummary", "updateProgress", "pollSeconds", "openAtLogin", "showAccountTag", "accountTag", "tagDx", "tagDy", "tagScale", "tagAlpha"]);
+  const data = await chrome.storage.local.get([STATE_KEY, SAMPLES_KEY, ALERTS_KEY, BADGE_KEY, ICON_SHAPE_KEY, NUMBER_ALPHA_KEY, NUMBER_SCALE_KEY, NUMBER_DX_KEY, NUMBER_DY_KEY, BLOCKS_KEY, WINDOWS_KEY, FLOG_KEY, WEEKLY_KEY, "viewScope", "instanceName", "showAccountTag", "accountTag", "tagDx", "tagDy", "tagScale", "tagAlpha", "projMode", "appVersion", "service", "dataSource", "dataPriority", "claudeCodeConnected", "remoteUrl", "remoteUrlOnline", "remoteTokenSet", "remoteFromEnv", "serverVersion", "remoteVia", "updateAdvice", "updateCheck", "repoUrl", "updateChannel", "canInstallUpdate", "updateSummary", "updateProgress", "pollSeconds", "openAtLogin"]);
+  ui.service = data.service === "codex" ? "Codex" : "Claude";
+  if ($("service-name")) $("service-name").textContent = ui.service + (data.instanceName ? ` · ${data.instanceName}` : "");
   model = { state: data[STATE_KEY] || {}, samples: unpackSamples(data[SAMPLES_KEY]), blocks: data[BLOCKS_KEY] || [], weeklyLog: data[WEEKLY_KEY] || [], now: Date.now() };
   $("show-account-tag").checked = data.showAccountTag === true;
   if (document.activeElement !== $("account-tag")) $("account-tag").value = data.accountTag || "";
@@ -707,6 +806,7 @@ async function load() {
   updateTagLabels();
   model.tag = data.showAccountTag ? data.accountTag || "" : "";
   setScope(data.viewScope);
+  ui.projMode = PROJ_ORDER.includes(data.projMode) ? data.projMode : "now";
   $("icon-shape").value = ["rings", "donut", "pie1", "pie2", "pie3"].includes(data[ICON_SHAPE_KEY]) ? data[ICON_SHAPE_KEY] : "donut";
   const alpha = Math.round(Math.min(1, Math.max(0.15, Number(data[NUMBER_ALPHA_KEY]) || 0.48)) * 100);
   $("number-alpha").value = alpha;
@@ -722,7 +822,7 @@ async function load() {
   $("alerts").checked = data[ALERTS_KEY] !== false;
   $("badge-mode").value = data[BADGE_KEY] || "pace";
   // Con Claude Code como fuente y sin conectar, la tarjeta ofrece conectar desde el propio panel.
-  $("connect").hidden = !(data.dataSource === "claude-code" && !data.claudeCodeConnected && model.state.status !== "connected");
+  $("connect").hidden = !(data.service !== "codex" && data.dataSource === "claude-code" && !data.claudeCodeConnected && model.state.status !== "connected");
   renderSource(data);
   renderVersions(data);
   renderAll();
@@ -755,7 +855,14 @@ function showSource(source, priority = $("data-priority").value) {
   $("web-row").hidden = source !== "web" && !(source === "auto" && priority === "web");
 }
 function setStatus(text, state) { $("remote-status").textContent = text; $("remote-status").dataset.state = state || ""; }
+$("service").addEventListener("change", e => {
+  ui.weekBack = 0;
+  chrome.runtime.sendMessage({ type: "SET_SERVICE", value: e.target.value }, () => { void chrome.runtime.lastError; load(); });
+});
 function renderSource(data) {
+  $("service").value = data.service || "claude";
+  $("claude-sources").hidden = data.service === "codex";
+  $("service-hint").textContent = data.service === "codex" ? "Codex (sesiones locales). Sin login ni red." : "Historial y proyección propios de Claude.";
   const source = data.dataSource || "claude-code";
   ui.ccConnected = !!data.claudeCodeConnected;
   $("cc-desc").textContent = ui.ccConnected ? "Conectada: la app lee tus límites desde ahí" : "Sin conectar: no llegan datos";
@@ -823,11 +930,11 @@ $("remote-token").addEventListener("keydown", e => { if (e.key === "Enter") save
 
 // Versiones: pie con la app y el servidor (si se usa) y tarjeta con los avisos de actualización.
 function renderVersions(data) {
-  ui.source = data.dataSource === "claude-code" ? "Claude Code" : data.dataSource === "remote" ? `tu servidor${data.remoteVia ? ` (${data.remoteVia})` : ""}` : "Claude.ai";
+  ui.source = data.service === "codex" ? "Codex (sesiones locales)" : data.dataSource === "claude-code" ? "Claude Code" : data.dataSource === "remote" ? `tu servidor${data.remoteVia ? ` (${data.remoteVia})` : ""}` : "Claude.ai";
   const parts = [];
   if (data.appVersion) parts.push(`AI Usage Monitor v${data.appVersion}`);
-  if (data.dataSource === "remote" && data.serverVersion) parts.push(`servidor v${data.serverVersion}${data.remoteVia ? ` (${data.remoteVia === "online" ? "online" : "local"})` : ""}`);
-  else if (data.dataSource === "remote" && data.remoteVia) parts.push(`servidor sin versión (${data.remoteVia})`);
+  if (data.service !== "codex" && data.dataSource === "remote" && data.serverVersion) parts.push(`servidor v${data.serverVersion}${data.remoteVia ? ` (${data.remoteVia === "online" ? "online" : "local"})` : ""}`);
+  else if (data.service !== "codex" && data.dataSource === "remote" && data.remoteVia) parts.push(`servidor sin versión (${data.remoteVia})`);
   $("app-version").textContent = parts.join(" · ");
   $("repo-link").hidden = !data.repoUrl;
   $("repo-link").dataset.url = data.repoUrl || "";
@@ -919,13 +1026,74 @@ $("repo-link").addEventListener("click", e => { e.preventDefault(); chrome.runti
 $("update-check").addEventListener("change", e => { $("channel-row").hidden = !e.target.checked; chrome.storage.local.set({ updateCheck: e.target.checked }); });
 
 // Dos vistas: «Uso» (lo que se mira a diario) y «Ajustes» (lo que se toca de vez en cuando), con el engranaje de la cabecera.
+// Instancias: la lista sale del proceso principal (registro compartido); abrir, quitar y clonar son acciones suyas.
+const sendMessage = message => new Promise(resolve => chrome.runtime.sendMessage(message, resolve));
+async function loadInstances() {
+  const r = await sendMessage({ type: "INSTANCES" });
+  const host = $("instances");
+  host.replaceChildren();
+  const status = text => { $("instance-status").textContent = text || ""; };
+  for (const it of (r && r.items) || []) {
+    const row = html("div", "row inst-row");
+    const text = html("div", "row-text");
+    const title = html("span", "row-title", it.name);
+    title.append(html("span", `inst-badge${it.running ? " on" : ""}`, it.current ? "esta" : it.running ? "abierta" : "cerrada"));
+    text.append(title);
+    const together = html("label", "inst-together");
+    const check = html("input");
+    check.type = "checkbox"; check.checked = !!it.autoOpen;
+    check.addEventListener("change", async () => { await sendMessage({ type: "INSTANCE_UPDATE", id: it.id, autoOpen: check.checked }); });
+    together.append(check, document.createTextNode(" Abrir junto con las otras marcadas"));
+    text.append(together);
+    row.append(text);
+    const actions = html("div", "inst-actions");
+    const link = (label, fn) => { const b = html("button", "link-btn", label); b.addEventListener("click", fn); actions.append(b); return b; };
+    if (!it.current) link(it.running ? "Mostrar" : "Abrir", async () => { await sendMessage({ type: "INSTANCE_OPEN", id: it.id }); setTimeout(loadInstances, 3000); });
+    link("Renombrar", () => {
+      const input = html("input");
+      input.type = "text"; input.maxLength = 24; input.value = it.name; input.setAttribute("aria-label", `Nombre de «${it.name}»`);
+      title.replaceChildren(input); input.focus(); input.select();
+      let done = false;
+      const finish = async save => {
+        if (done) return; done = true;
+        if (save && input.value.trim() !== it.name) await sendMessage({ type: "INSTANCE_UPDATE", id: it.id, name: input.value });
+        loadInstances();
+      };
+      input.addEventListener("keydown", e => { if (e.key === "Enter") finish(true); else if (e.key === "Escape") finish(false); });
+      input.addEventListener("blur", () => finish(true));
+    });
+    link("Lanzador", async () => {
+      const res = await sendMessage({ type: "INSTANCE_LAUNCHER", id: it.id });
+      status(res && res.error ? res.error : res && res.ok ? "Lanzador creado en ~/Applications: abre solo esta instancia." : "");
+    }).title = "Crea una app en ~/Applications que abre solo esta instancia";
+    if (!it.main && !it.current) link("Quitar…", async () => {
+      const res = await sendMessage({ type: "INSTANCE_REMOVE", id: it.id });
+      status(res && res.error ? res.error : res && res.ok ? `«${it.name}» quitada.` : "");
+      loadInstances();
+    });
+    row.append(actions);
+    host.append(row);
+  }
+}
+$("instances-box").addEventListener("toggle", () => { if ($("instances-box").open) loadInstances(); });
+$("instance-clone").addEventListener("click", async () => {
+  const button = $("instance-clone");
+  button.disabled = true;
+  const res = await sendMessage({ type: "INSTANCE_CLONE", name: $("instance-name").value });
+  button.disabled = false;
+  if (res && res.ok) { $("instance-name").value = ""; $("instance-status").textContent = `«${res.name}» creada y abierta.`; }
+  else $("instance-status").textContent = res && res.error ? res.error : "";
+  loadInstances();
+  setTimeout(loadInstances, 3000);      // la instancia nueva tarda un poco en arrancar y figurar como abierta
+});
+
 function showSettings(open) {
   $("view-usage").hidden = open;
   $("view-settings").hidden = !open;
   $("settings-btn").setAttribute("aria-pressed", String(open));
   $("settings-btn").title = open ? "Volver al uso" : "Ajustes";
   window.scrollTo(0, 0);
-  if (open) renderIconPreview(); else { hideTip(); renderChart(); }
+  if (open) { renderIconPreview(); } else { hideTip(); renderChart(); }
 }
 $("settings-btn").addEventListener("click", () => showSettings($("view-settings").hidden));
 $("settings-back").addEventListener("click", () => showSettings(false));
@@ -942,6 +1110,11 @@ $("scope-btn").addEventListener("click", () => {
   setScope(ui.scope === "week" ? "window" : "week");
   chrome.storage.local.set({ viewScope: ui.scope });
   renderAll();
+});
+$("full-projection").addEventListener("click", () => {
+  ui.projMode = PROJ_ORDER[(PROJ_ORDER.indexOf(ui.projMode) + 1) % PROJ_ORDER.length];
+  chrome.storage.local.set({ projMode: ui.projMode });
+  renderChart();
 });
 $("week-prev").addEventListener("click", () => { ui.weekBack++; renderChart(); });
 $("week-next").addEventListener("click", () => { ui.weekBack--; renderChart(); });

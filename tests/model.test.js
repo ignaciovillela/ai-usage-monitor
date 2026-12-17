@@ -350,3 +350,53 @@ test("weekBadge: ícono de la vista Semana usa el uso y el reinicio semanales", 
   assert.equal(none.text, "");
   assert.equal(none.level, "idle");
 });
+
+test("weeklyPlan: parte de cero, cubre siete días y conserva la banda del 80 %", () => {
+  const cur = weeklyCycle(R_CUR, WK_NOW);
+  const history = [weeklyCycle(R_PREV2, Infinity), weeklyCycle(R_PREV, Infinity)];
+  const before = JSON.stringify(history.concat([cur]));
+  const plan = m.weeklyPlan(history.concat([cur]), cur);
+  const t0 = R_CUR - 7 * 24 * HOUR;
+  assert.deepStrictEqual(plan.points[0], { ts: t0, value: 0 });
+  assert.strictEqual(plan.band.ts.at(-1), R_CUR);
+  assert.strictEqual(plan.theta, 1);
+  assert.strictEqual(plan.cycles, 2);
+  assert(plan.band.mid.at(-1) > 0);
+  plan.band.mid.forEach((v, i) => assert(plan.band.lo[i] <= v && v <= plan.band.hi[i]));
+  assert.strictEqual(JSON.stringify(history.concat([cur])), before);
+  // Ver el ciclo ya terminado da el mismo plan; ni sus lecturas ni las semanas posteriores lo entrenan.
+  const closed = weeklyCycle(R_CUR, Infinity);
+  assert.deepStrictEqual(m.weeklyPlan(history.concat([closed, weeklyCycle(R_CUR + 7 * 24 * HOUR, Infinity)]), closed), plan);
+});
+
+test("weeklyPlan: sin ciclos anteriores no inventa un plan con el consumo actual", () => {
+  const cur = weeklyCycle(R_CUR, WK_NOW);
+  assert.strictEqual(m.weeklyPlan([cur], cur), null);
+});
+
+test("windowPlan: usa el motor probabilístico desde 0 hasta las cinco horas, sin datos posteriores", () => {
+  const t0 = NOW, reset = t0 + WINDOW_MS;
+  const history = [];
+  for (let k = Math.floor(t0 / BLOCK_MS) - 60; k < Math.floor(t0 / BLOCK_MS); k++) {
+    history.push([k, 100, k % 2 ? 20 : 0, 0]);
+  }
+  const plan = m.windowPlan(history, reset);
+  assert.strictEqual(plan.engine, "prob");
+  assert.strictEqual(plan.at, t0);
+  assert.deepStrictEqual(plan.band[0], [0, 0, 0, 0]);
+  assert.strictEqual(plan.band.at(-1)[0], 300);
+  assert.strictEqual(plan.drivers.n, 0);
+  assert.strictEqual(plan.why, "");
+  for (const [, lo, mid, hi] of plan.band) assert(0 <= lo && lo <= mid && mid <= hi && hi <= 100);
+  const future = Array.from({ length: 30 }, (_, i) => [Math.floor(t0 / BLOCK_MS) + i, 1000, 500, 0]);
+  assert.deepStrictEqual(m.windowPlan(history.concat(future), reset), plan);
+  plan.finalQ.forEach((v, i) => assert(Math.abs(v - plan.band.at(-1)[i + 1]) < 1e-4));
+});
+
+test("windowPlan: sin historial identifica los supuestos iniciales y es reproducible", () => {
+  const reset = NOW + WINDOW_MS;
+  const plan = m.windowPlan([], reset);
+  assert.match(plan.why, /Sin historial previo/);
+  assert.strictEqual(plan.drivers.days, 0);
+  assert.deepStrictEqual(m.windowPlan([], reset), plan);
+});

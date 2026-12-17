@@ -44,3 +44,31 @@ test("etiqueta: apagada por defecto, respeta mayúsculas y minúsculas, con lím
   assert.equal(s.tagDx, -.5); assert.equal(s.tagDy, -.5);
   assert.equal(s.tagScale, 1); assert.equal(s.tagAlpha, .7);
 });
+
+test("service válido se respeta; ausente o inválido usa Claude", () => {
+  for (const service of [undefined, "otro", "claude", "codex"]) {
+    store.saveSettings({ service, source: "web" });
+    const s = store.loadSettings();
+    assert.equal(s.service, service === "codex" ? "codex" : "claude");
+    assert.equal(s.source, "web");
+  }
+});
+test("historial por servicio conserva el archivo heredado de Claude", () => {
+  store.saveData({ samples: [1], state: { lastNotifiedThreshold: 80 } });
+  store.saveData({ samples: [2] }, "codex");
+  assert.deepEqual(store.loadData("claude"), { samples: [1], state: { lastNotifiedThreshold: 80 } });
+  assert.deepEqual(store.loadData("codex"), { samples: [2] });
+  assert.ok(fs.existsSync(path.join(dir, "usage-data.json")));
+  assert.ok(fs.existsSync(path.join(dir, "usage-data-codex.json")));
+});
+
+test("projMode: «now» por defecto, acepta now/plan/both y descarta lo inválido", () => {
+  store.saveSettings({});
+  assert.equal(store.loadSettings().projMode, "now");
+  for (const mode of ["plan", "both", "now"]) {
+    store.saveSettings({ ...store.loadSettings(), projMode: mode });
+    assert.equal(store.loadSettings().projMode, mode);
+  }
+  store.saveSettings({ ...store.loadSettings(), projMode: "otra" });
+  assert.equal(store.loadSettings().projMode, "now");
+});

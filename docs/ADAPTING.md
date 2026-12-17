@@ -1,10 +1,14 @@
 # Adaptar el proyecto a otra suscripción o servicio
 
-El modelo de proyección no sabe nada de Claude: recibe, en cada lectura, **un porcentaje de uso de una ventana que se reinicia**. Todo lo específico de claude.ai está en pocos lugares.
+El modelo de proyección no sabe nada de Claude: recibe, en cada lectura, **un porcentaje de uso de una ventana que se reinicia**. La app ya permite elegir Claude o Codex mediante el ajuste `service` (Claude por defecto), sin cambiar `source`, que selecciona la fuente de Claude.
 
 ## 1. El contrato del proveedor
 
-`src/providers/claude.js` exporta dos funciones; para otro servicio, escribe un archivo equivalente y cámbialo en el `require` de `src/main.js`:
+`src/providers/codex.js` es un ejemplo local sin red: exporta `readFeed(home, now)` y el parser puro `parseFeed(text, now)`. Lee las colas JSONL de las sesiones recientes, convierte segundos Unix a ms y descarta ventanas vencidas. Usa `USAGE_MONITOR_CODEX_HOME`, `CODEX_HOME` o `~/.codex`, en ese orden.
+
+Para añadir otro servicio, conecta su proveedor en `readUsage` y el selector de Ajustes, y dale un archivo de datos propio en `src/store.js`. Al cambiar de servicio se guarda el anterior, se carga su historial/modelo/estado y se descartan consultas pendientes del anterior. Claude mantiene `usage-data.json`; Codex usa `usage-data-codex.json`. Ambos tienen ventana corta de 5 h.
+
+Para proveedores web, `src/providers/claude.js` exporta dos funciones:
 
 ```js
 pageScript(cachedOrgId) => string

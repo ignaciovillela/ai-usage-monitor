@@ -554,6 +554,23 @@ function weeklyForecast(log, cur, now) {
   return { points, band: series, hit, pHit, hitQ, finalQ: [lo[lo.length - 1], series.mid[series.mid.length - 1], hi[hi.length - 1]],
     theta, learning: past < WK_MIN_CYCLES, cycles: past };
 }
+// Plan desde cero: solo aprende de ciclos cerrados antes del inicio, también al mirar semanas pasadas.
+function weeklyPlan(log, cycle) {
+  const t0 = cycle[1] - 7 * DAY_MS;
+  return weeklyForecast(log.filter(r => r[1] <= t0), [cycle[0], cycle[1], 0, [[t0, 0]]], t0);
+}
+
+// La ventana completa no usa la actividad ni la intensidad observadas después de su inicio.
+function windowPlan(blocks, resetsAt) {
+  const t0 = resetsAt - WINDOW_MS;
+  const history = (blocks || []).filter(b => (b[0] + 1) * BLOCK_MS <= t0);
+  const learned = fitModel(history, t0);
+  const ctx = windowContext([], { utilization: 0, resetsAt }, t0, learned.thr);
+  const f = forecast(ctx, learned, t0, { seed: Math.imul(Math.round(resetsAt / BLOCK_MS), 2654435761) >>> 0 });
+  f.why = learned.days ? "" : "Sin historial previo: plan con los supuestos iniciales del modelo probabilístico.";
+  return f;
+}
+
 // Entrada: [reinicio, ts, uso×10, pHit×1000, mediana|0]
 function appendForecastLog(log, f, resetsAt, u, now) {
   const last = log[log.length - 1];

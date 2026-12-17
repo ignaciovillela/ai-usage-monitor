@@ -39,6 +39,8 @@ Instala la última versión sin avisos de SmartScreen y la abre. Para que ademá
 
 > **Antes se llamaba «Usage Monitor».** Si ya la tenías, el instalador de una línea la reemplaza, la app trae tu historial y ajustes, y reapunta la conexión con Claude Code. Hay que volver a iniciar sesión en claude.ai (si usas esa fuente) y a poner el token del servidor propio. Una versión anterior a este cambio no puede actualizarse sola a esta: instala una vez con la línea de arriba.
 
+El botón «Completa» del gráfico compara el uso real con el plan desde el inicio de la semana o ventana de 5 h, con un rango del 80 %.
+
 ## Qué hace
 
 - **Ícono dinámico** (se redibuja cada pocos segundos): uso de la ventana, tiempo transcurrido, y un número opcional (veredicto, probabilidad, porcentaje, tiempo hasta el límite o el reinicio). Forma, tamaño, posición y transparencia configurables.
@@ -144,6 +146,12 @@ El pie del panel muestra la versión de la app y, con servidor propio, la del se
 
 **Resumen de la actualización.** Al abrir una versión distinta de la última vez, el panel muestra *Actualizado a vX* con lo que cambió: las viñetas de las notas de los releases intermedios y los títulos de los commits entre ambas versiones (sin los merges), hasta que pulses *Entendido*. Si la versión anterior era un dev que ya se borró (se conservan 10), no hay lista de commits y queda solo el enlace a GitHub. Con *Buscar actualizaciones* desactivado no se consulta GitHub y el resumen solo dice de qué versión vienes.
 
+## Instancias independientes (clonar la app)
+
+En Ajustes → **Instancias independientes** (plegado, al final), **Clonar esta app** crea otra instancia con su propia carpeta de datos (`AI Usage Monitor 2`, `… 3`, etc.): historial, ajustes y servicio propios, así que una puede medir Claude y otra Codex, abiertas a la vez. Se puede copiar el historial al clonar; la sesión de claude.ai y el token del servidor propio no se heredan.
+
+Ninguna depende de otra: cada una es su propio proceso. Desde la lista se pueden **abrir**, **renombrar** (también la principal), **quitar** (con opción de mover sus datos a la papelera) y marcar **Abrir junto con las otras marcadas**: al abrir una instancia marcada se abren también las demás marcadas; las sin marcar se abren solas. **Lanzador** (macOS) crea en `~/Applications` una mini-app que abre solo esa instancia, para no pasar por la principal. La lista se comparte entre instancias vía `~/.ai-usage-monitor/instances.json`.
+
 ## Distinguir instancias
 
 En Ajustes → Ícono, **Etiqueta en el ícono** escribe un texto propio de hasta 3 caracteres (se respetan mayúsculas y minúsculas), en la esquina superior izquierda, fuera del gráfico. Se pueden ajustar posición, tamaño y transparencia, con vista previa. Viene apagada.
@@ -155,3 +163,11 @@ Todo queda en tu equipo: `~/Library/Application Support/AI Usage Monitor` (macOS
 ## Licencia
 
 [MIT](LICENSE)
+
+## OpenAI Codex (sesiones locales)
+
+En **Ajustes → Servicio**, elige **Codex** para mostrar su ventana de cinco horas o su cupo semanal en el Dock/bandeja. No requiere login ni consultas de red: lee los eventos `token_count` con `rate_limits` de `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, sin modificar Codex. Primero debes usar una sesión de Codex que registre esos límites.
+
+Se respeta `CODEX_HOME`; para pruebas, `USAGE_MONITOR_CODEX_HOME` tiene prioridad. La búsqueda revisa las 14 carpetas de fecha más recientes, ordena sus sesiones por modificación y lee como máximo la cola de 1 MiB de los 64 archivos más recientes. Los límites vencidos cuentan como sin uso; el sondeo sigue el intervalo de Ajustes. Claude conserva `usage-data.json` y su ajuste de fuente; Codex guarda historial, modelo, proyección y estado de alertas en `usage-data-codex.json`.
+
+Para probar: `USAGE_MONITOR_DEBUG=1 npm start` y selecciona Codex en Ajustes.
