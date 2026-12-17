@@ -1062,10 +1062,11 @@ async function loadInstances() {
       input.addEventListener("keydown", e => { if (e.key === "Enter") finish(true); else if (e.key === "Escape") finish(false); });
       input.addEventListener("blur", () => finish(true));
     });
-    link("Lanzador", async () => {
-      const res = await sendMessage({ type: "INSTANCE_LAUNCHER", id: it.id });
-      status(res && res.error ? res.error : res && res.ok ? "Lanzador creado en ~/Applications: abre solo esta instancia." : "");
-    }).title = "Crea una app en ~/Applications que abre solo esta instancia";
+    if (!it.main) link("Ícono propio", async () => {
+      status("Preparando la copia…");
+      const res = await sendMessage({ type: "INSTANCE_BUNDLE", id: it.id });
+      status(res && res.error ? res.error : res && res.ok ? "Copia lista en Finder: arrástrala al Dock, junto a la principal." : "");
+    }).title = "Muestra la copia de esta instancia, con su propio ícono en el Dock, para fijarla donde quieras";
     if (!it.main && !it.current) link("Quitar…", async () => {
       const res = await sendMessage({ type: "INSTANCE_REMOVE", id: it.id });
       status(res && res.error ? res.error : res && res.ok ? `«${it.name}» quitada.` : "");

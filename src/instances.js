@@ -121,20 +121,21 @@ function isRunning(dataDir) {
   } catch (e) { return e.code === "EPERM"; }
 }
 
-// Cómo lanzar otra instancia. En macOS empaquetada se usa `open -n`, que da a cada instancia su propio ícono en el Dock;
-// en el resto, el mismo ejecutable con la carpeta de datos en el entorno.
-function launchSpec({ platform, packaged, execPath, appPath, dataDir }) {
-  if (platform === "darwin" && packaged) {
-    const bundle = path.resolve(execPath, "..", "..", "..");
-    return { command: "/usr/bin/open", args: ["-n", "-a", bundle, "--env", `USAGE_MONITOR_DATA=${dataDir}`], env: null };
+// Copia propia de la app para una instancia clonada (macOS): otro paquete .app con otro identificador, de modo que el Dock le da
+// su propio ícono (fijable al lado del principal) en vez de sumarlo al final de las apps abiertas. Se nombra «AI Usage Monitor N.app»
+// y, al arrancar con ese nombre, la copia usa sola la carpeta «AI Usage Monitor N» (sin variables de entorno).
+const COPY_APP = /\/AI Usage Monitor (\d+)\.app\/Contents\/MacOS\/[^/]+$/;
+const copyNumber = execPath => { const m = COPY_APP.exec(String(execPath).replace(/\\/g, "/")); return m ? Number(m[1]) : null; };
+const bundlesDir = () => process.env.USAGE_MONITOR_BUNDLES || path.join(os.homedir(), "Applications", "Instancias de AI Usage Monitor");
+const bundlePath = (dataDir, dir = bundlesDir()) => path.join(dir, `${path.basename(dataDir)}.app`);
+
+// Cómo lanzar otra instancia. En macOS empaquetada se abre su copia con `open` (si ya corre, solo pasa al frente); en el resto,
+// el mismo ejecutable con la carpeta de datos en el entorno.
+function launchSpec({ platform, packaged, execPath, appPath, dataDir, bundle }) {
+  if (platform === "darwin" && packaged && bundle) {
+    return { command: "/usr/bin/open", args: ["-a", bundle, "--env", `USAGE_MONITOR_DATA=${dataDir}`], env: null };
   }
   return { command: execPath, args: packaged ? [] : [appPath], env: { USAGE_MONITOR_DATA: dataDir } };
 }
 
-// Script de AppleScript de un lanzador (.app) que abre solo esa instancia. Las rutas van entre comillas de shell.
-const asString = v => `"${String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-function launcherScript({ bundle, dataDir }) {
-  return `do shell script "/usr/bin/open -n -a " & quoted form of ${asString(bundle)} & " --env " & quoted form of ${asString("USAGE_MONITOR_DATA=" + dataDir)}`;
-}
-
-module.exports = { update, companions, launcherScript,  BASE_NAME, registryFile, cleanName, isCloneDir, readRegistry, list, nextNumber, cloneSettings, create, unregister, isRunning, launchSpec };
+module.exports = { update, companions, copyNumber, bundlesDir, bundlePath,  BASE_NAME, registryFile, cleanName, isCloneDir, readRegistry, list, nextNumber, cloneSettings, create, unregister, isRunning, launchSpec };

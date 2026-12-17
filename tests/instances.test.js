@@ -102,8 +102,8 @@ test("instancias: detecta si hay un proceso vivo con la carpeta", t => {
 
 test("instancias: cómo se lanza otra instancia según plataforma", () => {
   const dataDir = "/d/AI Usage Monitor 2";
-  const mac = inst.launchSpec({ platform: "darwin", packaged: true, execPath: "/Applications/AI Usage Monitor.app/Contents/MacOS/AI Usage Monitor", appPath: "/x", dataDir });
-  assert.deepEqual(mac, { command: "/usr/bin/open", args: ["-n", "-a", "/Applications/AI Usage Monitor.app", "--env", `USAGE_MONITOR_DATA=${dataDir}`], env: null });
+  const mac = inst.launchSpec({ platform: "darwin", packaged: true, execPath: "/x", appPath: "/x", dataDir, bundle: "/b/AI Usage Monitor 2.app" });
+  assert.deepEqual(mac, { command: "/usr/bin/open", args: ["-a", "/b/AI Usage Monitor 2.app", "--env", `USAGE_MONITOR_DATA=${dataDir}`], env: null });
   const win = inst.launchSpec({ platform: "win32", packaged: true, execPath: "C:\\App\\AI Usage Monitor.exe", appPath: "x", dataDir });
   assert.deepEqual(win, { command: "C:\\App\\AI Usage Monitor.exe", args: [], env: { USAGE_MONITOR_DATA: dataDir } });
   const dev = inst.launchSpec({ platform: "darwin", packaged: false, execPath: "/n/electron", appPath: "/repo", dataDir });
@@ -144,8 +144,11 @@ test("instancias: las marcadas se abren juntas solo si la que arranca también e
   assert.deepEqual(inst.companions(appData, b.dataDir, file), [], "una sin marcar no arrastra a las demás");
 });
 
-test("instancias: el script del lanzador cita las rutas y escapa comillas", () => {
-  const sc = inst.launcherScript({ bundle: '/A "x"/App.app', dataDir: "/d/AI Usage Monitor 2" });
-  assert(sc.includes('quoted form of "/A \\"x\\"/App.app"'));
-  assert(sc.includes('quoted form of "USAGE_MONITOR_DATA=/d/AI Usage Monitor 2"'));
+test("instancias: una copia propia se reconoce por el nombre de su paquete", () => {
+  const exe = "/Users/x/Applications/Instancias de AI Usage Monitor/AI Usage Monitor 3.app/Contents/MacOS/AI Usage Monitor";
+  assert.equal(inst.copyNumber(exe), 3);
+  assert.equal(inst.copyNumber("/Applications/AI Usage Monitor.app/Contents/MacOS/AI Usage Monitor"), null);
+  assert.equal(inst.copyNumber("/Applications/AI Usage Monitor dev.app/Contents/MacOS/AI Usage Monitor"), null);
+  assert.equal(inst.copyNumber("/Users/x/electron"), null);
+  assert.equal(inst.bundlePath("/d/AI Usage Monitor 2", "/b"), "/b/AI Usage Monitor 2.app");
 });

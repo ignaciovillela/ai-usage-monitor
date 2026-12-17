@@ -10,7 +10,6 @@ const { parseUsage, pageScript } = require("./providers/claude");
 const claudeCode = require("./providers/claude-code");
 const codex = require("./providers/codex");
 const instances = require("./instances");
-const os = require("os");
 const remote = require("./providers/remote");
 const updates = require("./updates");
 const selfupdate = require("./selfupdate");
@@ -28,6 +27,9 @@ const PAGE_RELOAD_MS = 3 * 60 * 60 * 1000;
 const APP_ID = "io.github.ignaciovillela.ai-usage-monitor";
 if (process.platform === "win32") app.setAppUserModelId(APP_ID);   // necesario para las notificaciones de Windows
 if (process.env.USAGE_MONITOR_APPDATA) app.setPath("appData", process.env.USAGE_MONITOR_APPDATA);   // para pruebas: otra carpeta donde viven las instancias
+// Una copia propia de la app («AI Usage Monitor N.app», ver instances.js) usa sola su carpeta de datos, abierta desde el Dock o Finder.
+const COPY_NUMBER = !process.env.USAGE_MONITOR_DATA ? instances.copyNumber(process.execPath) : null;
+if (COPY_NUMBER) process.env.USAGE_MONITOR_DATA = path.join(app.getPath("appData"), `${instances.BASE_NAME} ${COPY_NUMBER}`);
 if (process.env.USAGE_MONITOR_DATA) app.setPath("userData", process.env.USAGE_MONITOR_DATA);   // para pruebas: otra instancia, otros datos
 // Instalaciones anteriores (la app se llamó «Usage Monitor» y antes «Claude Usage»): se copian historial y ajustes una sola vez.
 // La sesión de claude.ai no se copia (ni el token del servidor propio, que va cifrado con la clave del nombre anterior): hay que ponerlos de nuevo.
@@ -491,7 +493,7 @@ function refreshInstanceName() {
 }
 // «Abrir juntas»: al abrir una instancia marcada, se abren también las demás marcadas que no estén corriendo.
 function openCompanions() {
-  try { for (const it of instances.companions(app.getPath("appData"), app.getPath("userData"))) if (!instances.isRunning(it.dataDir)) launchInstance(it.dataDir); } catch (_) { /* es una comodidad: no debe frenar el arranque */ }
+  try { for (const it of instances.companions(app.getPath("appData"), app.getPath("userData"))) if (!instances.isRunning(it.dataDir)) launchInstance(it).catch(() => {}); } catch (_) { /* es una comodidad: no debe frenar el arranque */ }
 }
 function updateInstance(msg) {
   const patch = {};
@@ -502,26 +504,58 @@ function updateInstance(msg) {
   refreshInstanceName(); notifyPanel();
   return { ok: true };
 }
-// Lanzador de macOS: una mini-app en ~/Applications que abre solo esa instancia (la misma técnica de «open -n» con su carpeta).
-async function createLauncher(id) {
-  if (process.platform !== "darwin" || !app.isPackaged) return { ok: false, error: "Solo disponible en la app instalada de macOS." };
-  const item = instances.list(app.getPath("appData")).find(i => i.id === id);
-  if (!item) return { ok: false };
-  const dir = process.env.USAGE_MONITOR_LAUNCHERS || path.join(os.homedir(), "Applications");
-  const file = path.join(dir, `AI Usage Monitor – ${item.name.replace(/[\/:]/g, "-")}.app`);
-  if (fs.existsSync(file)) return { ok: false, error: `Ya existe «${path.basename(file)}» en ${dir}.` };
+const run = (cmd, args) => new Promise((resolve, reject) => require("child_process").execFile(cmd, args, (e, out, err) => e ? reject(new Error(String(err || e.message).trim())) : resolve(String(out).trim())));
+const plist = (file, cmd) => run("/usr/libexec/PlistBuddy", ["-c", cmd, file]);
+// Paquete de la app original: el instalado en /Applications o, si no, este mismo.
+const ownBundle = () => path.resolve(process.execPath, "..", "..", "..");
+const mainBundle = () => fs.existsSync("/Applications/AI Usage Monitor.app") ? "/Applications/AI Usage Monitor.app" : ownBundle();
+const canCopy = () => process.platform === "darwin" && app.isPackaged;
+// Deja lista la copia de una instancia: otro .app con otro identificador, clonado con copy-on-write (casi sin ocupar disco).
+// Si ya existe y está al día (misma versión) se reutiliza; si está abierta no se toca.
+async function ensureBundle(item) {
+  const target = instances.bundlePath(item.dataDir);
+  const info = path.join(target, "Contents", "Info.plist");
+  if (fs.existsSync(info)) {
+    if (instances.isRunning(item.dataDir)) return target;
+    if (await plist(info, "Print :CFBundleShortVersionString").catch(() => "") === app.getVersion()) return target;
+  }
+  const label = path.basename(item.dataDir), tmp = `${target}.nuevo`;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.rmSync(tmp, { recursive: true, force: true });
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    const bundle = path.resolve(process.execPath, "..", "..", "..");
-    const run = (cmd, args) => new Promise((resolve, reject) => require("child_process").execFile(cmd, args, (e, _o, err) => e ? reject(new Error(err || e.message)) : resolve()));
-    await run("/usr/bin/osacompile", ["-o", file, "-e", instances.launcherScript({ bundle, dataDir: item.dataDir })]);
-    await run("/usr/bin/codesign", ["--force", "--deep", "-s", "-", file]).catch(() => {});
-    shell.showItemInFolder(file);
-    return { ok: true, file };
-  } catch (e) { return { ok: false, error: e.message || String(e) }; }
+    await run("/bin/cp", ["-cR", ownBundle(), tmp]).catch(() => run("/bin/cp", ["-R", ownBundle(), tmp]));
+    const tmpInfo = path.join(tmp, "Contents", "Info.plist");
+    await plist(tmpInfo, `Set :CFBundleIdentifier ${APP_ID}.${label.replace(/[^0-9]/g, "")}`);
+    // Ojo: CFBundleName no se toca; Chromium busca sus procesos auxiliares («<nombre> Helper») por él y la app se cae al arrancar.
+    await plist(tmpInfo, `Set :CFBundleDisplayName ${label}`).catch(() => plist(tmpInfo, `Add :CFBundleDisplayName string ${label}`));
+    await run("/usr/bin/codesign", ["--force", "--deep", "-s", "-", tmp]);
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.renameSync(tmp, target);
+  } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
+  return target;
 }
-function launchInstance(dataDir) {
-  const spec = instances.launchSpec({ platform: process.platform, packaged: app.isPackaged, execPath: process.execPath, appPath: app.getAppPath(), dataDir });
+// Pone al día las copias de las instancias cerradas tras una actualización de la app (las abiertas se refrescan al reabrirlas).
+async function refreshBundles() {
+  if (!canCopy() || COPY_NUMBER) return;
+  for (const it of instances.list(app.getPath("appData"))) {
+    if (it.main || !fs.existsSync(instances.bundlePath(it.dataDir)) || instances.isRunning(it.dataDir)) continue;
+    await ensureBundle(it).catch(e => console.error("no se pudo actualizar la copia de", it.name, e.message));
+  }
+}
+// «Ícono propio»: deja lista la copia de la instancia y la muestra en Finder para fijarla en el Dock.
+async function revealBundle(id) {
+  const item = instances.list(app.getPath("appData")).find(i => i.id === id);
+  if (!item || item.main) return { ok: false };
+  if (!canCopy()) return { ok: false, error: "Solo disponible en la app instalada de macOS." };
+  try { const file = await ensureBundle(item); shell.showItemInFolder(file); return { ok: true }; }
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
+}
+async function launchInstance(item) {
+  let bundle = null;
+  if (canCopy()) bundle = item.main ? mainBundle() : await ensureBundle(item);
+  const spec = item.main && bundle
+    ? { command: "/usr/bin/open", args: ["-a", bundle], env: null }
+    : instances.launchSpec({ platform: process.platform, packaged: app.isPackaged, execPath: process.execPath, appPath: app.getAppPath(), dataDir: item.dataDir, bundle });
   const child = require("child_process").spawn(spec.command, spec.args, { detached: true, stdio: "ignore", env: spec.env ? { ...process.env, ...spec.env } : process.env });
   child.on("error", e => dialog.showErrorBox("No se pudo abrir la instancia", e.message));
   child.unref();
@@ -538,15 +572,15 @@ async function cloneInstance(name) {
     clearTimeout(saveTimer); saveTimer = null;
     store.saveData(serialize(), settings.service);      // el historial que se copia incluye lo último leído
     const made = instances.create({ appData: app.getPath("appData"), name: String(name || ""), settings, copyFrom: response === 1 ? app.getPath("userData") : null });
-    launchInstance(made.dataDir);
+    await launchInstance({ ...made, main: false });
     return { ok: true, name: made.name };
   } catch (e) { return { ok: false, error: e.message || String(e) }; }
 }
-function openInstance(id) {
+async function openInstance(id) {
   const item = instances.list(app.getPath("appData")).find(i => i.id === id);
   if (!item || item.dataDir === app.getPath("userData")) return { ok: false };
-  launchInstance(item.dataDir);      // si ya está abierta, su panel pasa al frente (bloqueo de instancia única)
-  return { ok: true };
+  try { await launchInstance(item); return { ok: true }; }      // si ya está abierta, su panel pasa al frente (bloqueo de instancia única)
+  catch (e) { return { ok: false, error: e.message || String(e) }; }
 }
 async function removeInstance(id) {
   const appData = app.getPath("appData");
@@ -704,7 +738,7 @@ ipcMain.handle("runtime-message", async (_e, message) => {
   if (message && message.type === "INSTANCE_OPEN") return openInstance(String(message.id));
   if (message && message.type === "INSTANCE_REMOVE") return removeInstance(String(message.id));
   if (message && message.type === "INSTANCE_UPDATE") return updateInstance(message);
-  if (message && message.type === "INSTANCE_LAUNCHER") return createLauncher(String(message.id));
+  if (message && message.type === "INSTANCE_BUNDLE") return revealBundle(String(message.id));
   if (message && message.type === "SET_SOURCE" && ["claude-code", "web", "remote", "oauth", "auto"].includes(message.value)) { updateSetting("source", message.value); return { ok: true }; }
   if (message && message.type === "SET_REMOTE") return setRemote(message);
   // Solo se copia un token generado en el panel (nada arbitrario al portapapeles).
@@ -889,6 +923,7 @@ app.whenReady().then(async () => {
   afterUpdateStartup(); noteVersionChange(); refreshUpdaterCopy();
   firstRunSetup();
   if (!MOCK) setTimeout(openCompanions, 1500);
+  if (!MOCK) setTimeout(() => refreshBundles().catch(() => {}), 8000);
   // Clic en el ícono del Dock abre el panel (se ignora el aviso inicial que macOS emite al arrancar).
   app.on("activate", () => { if (Date.now() - startedAt > 4000) showPanel(); });
 });
