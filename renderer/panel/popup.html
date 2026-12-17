@@ -10,7 +10,7 @@
   <main>
     <header>
       <div class="title">
-        <h1>AI Usage Monitor</h1>
+        <h1>AI Usage Monitor · <span id="service-name">Claude</span></h1>
         <p id="status" class="muted">Consultando…</p>
       </div>
       <div class="header-actions">
@@ -83,6 +83,7 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
             </button>
           </div>
+          <button id="full-projection" class="scope-btn" aria-pressed="false" title="Solo la proyección desde ahora. Clic para cambiar.">Actual</button>
           <button id="view-toggle" class="link-btn" aria-pressed="false">Ver tabla</button>
         </div>
         <div id="chart" class="chart"></div>
@@ -99,6 +100,11 @@
 
       <section class="card group" aria-labelledby="g-source">
         <h3 id="g-source">Fuente de datos</h3>
+        <div class="row">
+          <div class="row-text"><label class="row-title" for="service">Servicio</label><span id="service-hint" class="row-desc"></span></div>
+          <select id="service"><option value="claude">Claude</option><option value="codex">Codex</option></select>
+        </div>
+        <div id="claude-sources">
         <div class="row">
           <div class="row-text"><span class="row-title">Leer el uso desde</span><span id="source-hint" class="row-desc"></span></div>
           <select id="data-source">
@@ -152,6 +158,7 @@
             <button id="remote-save" class="text-btn primary">Guardar y probar</button>
           </div>
         </div>
+        </div>
       </section>
 
       <section class="card group" aria-labelledby="g-general">
@@ -173,6 +180,14 @@
 
       <section class="card group" aria-labelledby="g-icon">
         <h3 id="g-icon">Ícono</h3>
+        <label class="row switch-row">
+          <span class="row-text"><span class="row-title">Etiqueta en el ícono</span><span class="row-desc">Texto propio para distinguir instancias</span></span>
+          <input type="checkbox" id="show-account-tag" class="switch">
+        </label>
+        <div class="row">
+          <label class="row-title" for="account-tag">Texto (máx. 3 caracteres)</label>
+          <input id="account-tag" type="text" maxlength="3" size="4" placeholder="abc" autocomplete="off">
+        </div>
         <div class="icon-preview" aria-hidden="true">
           <div class="pv light"><canvas id="pv-light" width="128" height="128"></canvas><canvas id="pv-light-s" width="32" height="32"></canvas></div>
           <div class="pv dark"><canvas id="pv-dark" width="128" height="128"></canvas><canvas id="pv-dark-s" width="32" height="32"></canvas></div>
@@ -204,6 +219,14 @@
           <label class="slider"><span>Horizontal</span><input type="range" id="number-dx" min="-30" max="30" step="1"><b id="dx-value"></b></label>
           <label class="slider"><span>Vertical</span><input type="range" id="number-dy" min="-30" max="30" step="1"><b id="dy-value"></b></label>
           <button id="number-reset" class="link-btn small">Restablecer tamaño y posición</button>
+        </details>
+        <details class="sub">
+          <summary>Ajustar la etiqueta</summary>
+          <label class="slider"><span>Transparencia</span><input type="range" id="tag-alpha" min="15" max="100" step="5"><b id="tag-alpha-value"></b></label>
+          <label class="slider"><span>Tamaño</span><input type="range" id="tag-scale" min="50" max="160" step="5"><b id="tag-scale-value"></b></label>
+          <label class="slider"><span>Horizontal</span><input type="range" id="tag-dx" min="-50" max="50" step="1"><b id="tag-dx-value"></b></label>
+          <label class="slider"><span>Vertical</span><input type="range" id="tag-dy" min="-50" max="50" step="1"><b id="tag-dy-value"></b></label>
+          <button id="tag-reset" class="link-btn small">Restablecer tamaño y posición</button>
         </details>
       </section>
 
@@ -242,9 +265,23 @@
         <p id="import-status" class="row-desc" role="status"></p>
         <p id="precision" class="row-desc precision"></p>
       </section>
+
+      <section class="card group" aria-label="Instancias">
+        <details class="sub" id="instances-box">
+          <summary>Instancias independientes</summary>
+          <p class="row-desc">Cada instancia es esta misma app con su propio historial y ajustes. Se pueden abrir a la vez y cada una puede medir un servicio distinto.</p>
+          <div id="instances" class="instances"></div>
+          <div class="row">
+            <input id="instance-name" type="text" maxlength="24" placeholder="Nombre (opcional)" aria-label="Nombre de la nueva instancia" autocomplete="off">
+            <button id="instance-clone" class="scope-btn">Clonar esta app</button>
+          </div>
+          <p id="instance-status" class="row-desc" role="status"></p>
+        </details>
+      </section>
     </div>
 
     <footer title="Los tiempos son estimaciones, no garantías."><span id="app-version"></span><a id="repo-link" href="#" hidden>GitHub</a></footer>
+
   </main>
   <div id="tip" class="tip" role="status" hidden></div>
   <script src="util.js"></script>
